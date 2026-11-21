@@ -6,9 +6,44 @@
  * The original block program remains authoritative.  While it spends several
  * frames rebuilding and depth-sorting thousands of faces, this renderer draws
  * the same bundled OBJ directly from a static VBO so pointer drag remains
- * visually continuous.  When the pointer is released, the next completed VM
- * frame replaces the preview.
+ * visually continuous. Immutable bundled OBJ data can keep this VBO as the
+ * final presentation; projects that mutate the OBJ list use the ordinary VM
+ * renderer instead so dynamic geometry remains authoritative.
  */
+
+import {
+    INSTR_WORDS, OP_LISTSET, OP_LISTPUSH, OP_LISTINS, OP_LISTDEL, OP_LISTCLEAR,
+    OP_LISTSET_LL, OP_LISTGET, OP_LISTGET_L, OP_STOREVAR,
+} from './isa.js';
+
+const LIST_MUTATIONS = new Set([
+    OP_LISTSET, OP_LISTPUSH, OP_LISTINS, OP_LISTDEL, OP_LISTCLEAR, OP_LISTSET_LL,
+]);
+
+function listIsWritten(program, listIndex) {
+    const code = program?.code;
+    if (!code || listIndex < 0) return false;
+    for (let offset = 0; offset < code.length; offset += INSTR_WORDS) {
+        if (LIST_MUTATIONS.has(code[offset]) && code[offset + 1] === listIndex) return true;
+    }
+    return false;
+}
+
+export function objModelScales(program, count) {
+    const defaults = () => Array.from({ length: count }, () => 1);
+    const index = program.lists.findIndex(list => list.name === 'size');
+    const sizes = program.lists[index]?.initial;
+    if (index < 0 || listIsWritten(program, index) || sizes?.length !== count
+        || !sizes.every(value => Number.isFinite(Number(value)) && Number(value) > 0)) return defaults();
+    const slots = new Set(program.vars.flatMap((v, i) => v.name === 'size' ? [i] : []));
+    // Confirm this is the model transform's scale input, not an unrelated UI list.
+    for (let p = 0; p + 7 < program.code.length; p += INSTR_WORDS) {
+        if ((program.code[p] === OP_LISTGET || program.code[p] === OP_LISTGET_L)
+            && program.code[p + 2] === index && program.code[p + 4] === OP_STOREVAR
+            && slots.has(program.code[p + 5]) && program.code[p + 6] === program.code[p + 1]) return sizes.map(Number);
+    }
+    return defaults();
+}
 
 const shader = (gl, type, source) => {
     const s = gl.createShader(type);
@@ -41,7 +76,7 @@ function parseMaterials(text) {
     return out;
 }
 
-export function parseObj(text, materials, normalizationSpan = 0) {
+export function parseObj(text, materials, normalizationSpan = 0, sourceScale = 1) {
     const vertices = [];
     const triangles = [];
     let material = [0.58, 0.62, 0.66];
@@ -82,7 +117,8 @@ export function parseObj(text, materials, normalizationSpan = 0) {
         lo[i] = Math.min(lo[i], p[i]); hi[i] = Math.max(hi[i], p[i]);
     }
     const center = lo.map((v, i) => (v + hi[i]) * 0.5);
-    const span = Math.max(...hi.map((v, i) => v - lo[i])) || 1;
+    const modelScale = Number.isFinite(Number(sourceScale)) && Number(sourceScale) > 0 ? Number(sourceScale) : 1;
+    const span = (Math.max(...hi.map((v, i) => v - lo[i])) || 1) * modelScale;
     const displaySpan = Math.max(span, Number(normalizationSpan) || 0) || 1;
     const data = new Float32Array(triangles.length * 18);
     let o = 0;
@@ -96,9 +132,9 @@ export function parseObj(text, materials, normalizationSpan = 0) {
         const shade = Math.max(0.28, Math.min(1.08,
             0.55 + 0.45 * ((nx * 0.35 + ny * 0.75 + nz * 0.55) / nl)));
         for (const p of [a, b, c]) {
-            data[o++] = (p[0] - center[0]) * 2.25 / displaySpan;
-            data[o++] = (p[1] - center[1]) * 2.25 / displaySpan;
-            data[o++] = (p[2] - center[2]) * 2.25 / displaySpan;
+            data[o++] = (p[0] - center[0]) * modelScale * 2.25 / displaySpan;
+            data[o++] = (p[1] - center[1]) * modelScale * 2.25 / displaySpan;
+            data[o++] = (p[2] - center[2]) * modelScale * 2.25 / displaySpan;
             data[o++] = Math.min(1, color[0] * shade);
             data[o++] = Math.min(1, color[1] * shade);
             data[o++] = Math.min(1, color[2] * shade);
@@ -107,11 +143,42 @@ export function parseObj(text, materials, normalizationSpan = 0) {
     return { data: o === data.length ? data : data.slice(0, o), span };
 }
 
+const CAMERA_VARS = /^(?:eye[xyz]|cam(?:era)?[xyz]|az|el|pan|fov|viewgen)$/i;
+
 export class ObjPreviewRenderer {
     static supports(program) {
-        const list = program?.lists?.find((x) => x.name === 'obj');
-        return Boolean(list?.initial?.some((x) => /(?:^|\s)v\s/.test(String(x))
-            && /(?:^|\s)f\s/.test(String(x))));
+        if (!program) return false;
+        const listIndex = program?.lists?.findIndex((x) => x.name === 'obj') ?? -1;
+        if (listIndex < 0) return false;
+        const list = program?.lists?.[listIndex];
+        const hasObjFormat = Boolean(list?.initial?.some((x) => /(?:^|\s)v\s/.test(String(x))
+            && /(?:^|\s)f\s/.test(String(x))) && !listIsWritten(program, listIndex));
+        if (!hasObjFormat) return false;
+
+        // This VBO carries positions and flat colours, not UVs or sampled pixel
+        // textures. An immutable OBJ alone does not prove equivalent rendering:
+        // textured viewers also own fill/texture toggles and their drag path.
+        // Keep those projects entirely on the authoritative VM renderer rather
+        // than overlaying its raster output on an unrelated flat-colour mesh.
+        // Check every model, not only the initially selected one.
+        const hasPixelTextures = program.lists.some((entry) =>
+            String(entry.name).trim().toLowerCase() === 'texture'
+            && entry.initial?.some((value) => String(value ?? '').trim().length > 0));
+        if (hasPixelTextures) return false;
+
+        // 카메라 조작 변수나 시점 변수가 있는 프로젝트(예: OBJ Room 1인칭 탐색 엔진)는
+        // 자체 카메라 투영 로직을 가지므로 범용 고정 궤도 프리뷰 셰이더로 덮어쓰지 않는다.
+        const hasCameraVars = (program?.vars || []).some((v) => CAMERA_VARS.test(String(v?.name ?? '').trim()));
+        if (hasCameraVars) return false;
+
+        // 키보드 조작으로 시점/위치를 이동하는 작품도 고정 궤도 뷰어가 아니므로 배제
+        if (program?.usesKeys) return false;
+
+        // 모델 선택 변수 `obj`가 없는 임의의 3D 프로젝트는 순수 정적 모델 뷰어가 아니므로 배제
+        const hasObjVar = (program?.vars || []).some((v) => v?.name === 'obj');
+        if (!hasObjVar) return false;
+
+        return true;
     }
 
     constructor(gl, program) {
@@ -122,16 +189,17 @@ export class ObjPreviewRenderer {
         const mtl = program.lists.find((x) => x.name === 'mtl')?.initial?.[0] || '';
         this.materials = parseMaterials(mtl);
         const initialObjects = program.lists[this.objListIndex]?.initial || [];
+        this.modelScales = objModelScales(program, initialObjects.length);
         // Keep one camera scale across the selector.  Normalising every model
         // independently made the tiny 1-4 presets jump to full-screen size.
-        this.cachedBuffers = [];
-        this.normalizationSpan = initialObjects.reduce((largest, source) => {
-            const parsed = parseObj(source, this.materials);
-            return Math.max(largest, parsed?.span || 0);
-        }, 0);
-        for (let idx = 0; idx < initialObjects.length; idx += 1) {
-            const parsed = parseObj(initialObjects[idx], this.materials, this.normalizationSpan);
-            if (parsed) this.cachedBuffers[idx] = parsed;
+        this.cachedBuffers = initialObjects.map((source, i) => parseObj(source, this.materials, 0, this.modelScales[i]));
+        this.normalizationSpan = this.cachedBuffers.reduce((largest, parsed) => Math.max(largest, parsed?.span || 0), 0);
+        for (const parsed of this.cachedBuffers) {
+            if (!parsed) continue;
+            const ratio = parsed.span / (this.normalizationSpan || 1);
+            for (let i = 0; i < parsed.data.length; i += 6) {
+                parsed.data[i] *= ratio; parsed.data[i + 1] *= ratio; parsed.data[i + 2] *= ratio;
+            }
         }
         this.selected = -1;
         this.vertexCount = 0;
@@ -149,17 +217,25 @@ export class ObjPreviewRenderer {
         this.suppressionActiveForTick = false;
         this.awaitingCleanFrame = false;
         this.lastAdvanceSuppressed = false;
+        // An immutable bundled OBJ list can keep its VBO as the final visual
+        // result. Handing it back to the project's pen reconstruction exposed
+        // only outlines even though all 11,566 faces were already in this VBO.
+        this.retainedPresentation = !listIsWritten(program, this.objListIndex);
         // The preview may replace only the expensive presentation pass while a
         // real drag is in progress.  Recursive OBJ list transforms and pen
         // rasterisation are recomputed by the authoritative VM after release.
         // Keeping this set on the preview makes the optimisation unavailable
         // to ordinary projects.
+        const geometryLists = new Set(program.lists.flatMap((list, i) =>
+            /^(?:vertex[XYZUV]|f3|ft|fn|texture|num|z)$/.test(list.name) ? [i] : []));
         this.suppressedNativeIndexes = new Set(program.functions.flatMap((fn, index) => {
             const source = fn.nativeSource || '';
-            const isObjPresentationPass = fn.nativeRecursive
+            const isObjPresentationPass = fn.nativeRecursive && fn.nativeReadsHostOrInput === false
+                && fn.nativeReadLists?.some(i => geometryLists.has(i))
                 && (source.includes('_nativePen') || source.includes('_nativeLocate'));
             return isObjPresentationPass ? [index] : [];
         }));
+        this.modelPenDirty = true;
         this.buffer = gl.createBuffer();
         this.program = makeProgram(gl,
             'attribute vec3 aPos;attribute vec3 aColor;uniform vec2 uTurn;uniform float uAspect;varying vec3 vColor;void main(){float cy=cos(uTurn.x),sy=sin(uTurn.x),cx=cos(uTurn.y),sx=sin(uTurn.y);vec3 p=vec3(aPos.x*cy+aPos.z*sy,aPos.y,-aPos.x*sy+aPos.z*cy);p=vec3(p.x,p.y*cx-p.z*sx,p.y*sx+p.z*cx);float z=p.z+3.5;gl_Position=vec4(p.x*4.2/uAspect,p.y*4.2,z-0.22,z);vColor=aColor;}',
@@ -168,6 +244,12 @@ export class ObjPreviewRenderer {
         this.aColor = gl.getAttribLocation(this.program, 'aColor');
         this.uTurn = gl.getUniformLocation(this.program, 'uTurn');
         this.uAspect = gl.getUniformLocation(this.program, 'uAspect');
+    }
+
+    notifyPenCleared() {
+        if (this.retainedPresentation || this.suppressionActiveForTick || this.dragging) {
+            this.modelPenDirty = false;
+        }
     }
 
     setPointer(x, y, down) {
@@ -199,18 +281,25 @@ export class ObjPreviewRenderer {
         this.lastX = x;
         this.lastY = y;
         if (!down) {
+            const completedDrag = this.dragging;
             this.pressed = false;
             this.dragging = false;
+            // Drag frames use only the retained GPU mesh. Do not expose the old
+            // or partially rebuilt pen framebuffer on release; keep the preview
+            // until one ordinary logical tick has produced a complete frame.
+            if (completedDrag && !this.retainedPresentation) this.awaitingCleanFrame = true;
         }
     }
 
     /** Run a control tick while replacing only OBJ presentation functions. */
     withPresentationSuppressed(vm, callback) {
         const canSuppress = this.suppressedNativeIndexes.size > 0;
-        const suppress = canSuppress && (this.dragging || this.suppressionActiveForTick);
+        const suppress = canSuppress && (this.retainedPresentation
+            || this.dragging || this.suppressionActiveForTick);
         const ticksBefore = Number(vm?.stats?.ticks || 0);
         this.lastAdvanceSuppressed = suppress;
         if (!suppress) {
+            this.modelPenDirty = true;
             const result = callback();
             const completedCleanTick = !vm.tickInProgress
                 && Number(vm?.stats?.ticks || 0) > ticksBefore;
@@ -221,28 +310,37 @@ export class ObjPreviewRenderer {
         this.suppressionActiveForTick = true;
         const saved = [];
         const noOp = { instructionCount: 0, run: () => 0 };
+        const active = new Set((vm.nativeContinuations || []).filter(Boolean).map(c => c.functionIndex));
         for (const index of this.suppressedNativeIndexes) {
+            // Do not replace a function whose generator is already suspended.
+            // Let that bounded continuation finish instead of corrupting its row.
+            if (active.has(index)) continue;
             const native = vm.nativeFunctions[index];
             if (!native) continue;
-            saved.push([index, native]);
+            saved.push([index, native, vm.nativeRunners?.[index]]);
             vm.nativeFunctions[index] = noOp;
+            if (vm.nativeRunners) vm.nativeRunners[index] = noOp.run;
         }
         try {
             return callback();
         } finally {
-            for (const [index, native] of saved) vm.nativeFunctions[index] = native;
+            for (const [index, native, runner] of saved) {
+                vm.nativeFunctions[index] = native;
+                if (vm.nativeRunners) vm.nativeRunners[index] = runner;
+            }
             if (!vm.tickInProgress) {
                 this.suppressionActiveForTick = false;
                 // A suppressed tick never becomes the visible Entry frame.
                 // Keep the GPU image until one complete ordinary tick has
                 // rebuilt the authoritative pen layer after release.
-                this.awaitingCleanFrame = true;
+                this.awaitingCleanFrame = !this.retainedPresentation;
             }
         }
     }
 
     needsPreview(vm = null) {
-        return Boolean(this.dragging || this.suppressionActiveForTick || this.awaitingCleanFrame);
+        return Boolean(this.retainedPresentation || this.dragging
+            || this.suppressionActiveForTick || this.awaitingCleanFrame);
     }
 
     sync(vm) {
@@ -254,7 +352,7 @@ export class ObjPreviewRenderer {
         if (index === this.selected) return;
         let parsed = this.cachedBuffers?.[index];
         if (!parsed) {
-            parsed = parseObj(list[index], this.materials, this.normalizationSpan);
+            parsed = parseObj(list[index], this.materials, this.normalizationSpan, this.modelScales[index]);
             if (this.cachedBuffers) this.cachedBuffers[index] = parsed;
         }
         if (!parsed) return;

@@ -38,7 +38,7 @@ export function decideGate({ analysis, program, force = false }) {
     //    같이 세는 이유는, 모양 패스가 받지 못한 그림을 그릴 수는 없기 때문이다
     //    (로컬에서 만든 `.ent`는 주소가 꾸러미 안의 `temp/…`다).
     const draws = (m.penTotal || 0) + (m.fillTotal || 0) + (m.pictureTotal || 0);
-    if (draws === 0) {
+    if (!force && draws === 0) {
         return {
             run: false,
             code: 'no-draw',
@@ -77,7 +77,7 @@ export function decideGate({ analysis, program, force = false }) {
     }
 
     // 5. 컴파일은 됐는데 실행할 스레드가 없다. 시작 블록이 없는 작품이 여기 온다.
-    if (Array.isArray(program?.threads) && program.threads.length === 0) {
+    if (!force && Array.isArray(program?.threads) && program.threads.length === 0) {
         return {
             run: false,
             code: 'no-thread',

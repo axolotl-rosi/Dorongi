@@ -307,6 +307,8 @@ function optimizationFlags(m, tier) {
         segmentBatch: tier >= 2 && (m.penPerTick > 0 || m.fillPerTick > 0),
         // 티어 3 전용 — 사각형 1개를 4버텍스로 VBO에 스트리밍.
         polygonBatch: tier >= 3 && m.fillPerTick > 0,
+        // 픽셀/스캔라인/레이트레이싱 전용 초고속 패스 (Pixel Fast Path)
+        pixelFastPath: (m.penPerTick >= 50 || m.penTotal >= 200),
         // 블록 디스패치가 프레임을 먹기 시작하면 AOT로 펼쳐 둘 값어치가 있다.
         // 상한의 1/10(틱당 4,500블록)부터 켠다 — 그 아래는 컴파일 시간이 더 아깝다.
         aotCompile: Math.max(m.tickCost, m.startCost) >= TIER3_DISPATCH / 10,
@@ -318,6 +320,58 @@ function optimizationFlags(m, tier) {
 }
 
 // ── 공개 API ─────────────────────────────────────────────────────────────
+
+// Count reachable source once; unused functions and unreferenced lists do not
+// inflate the recommendation. No project code is executed during this pass.
+function sourceWorkload(project) {
+    const functions = new Map((project.functions || []).map(fn => [String(fn.id), fn]));
+    const lists = new Map((project.variables || []).filter(v => v.variableType === 'list')
+        .map(v => [String(v.id), Array.isArray(v.array) ? v.array.length : 0]));
+    const visited = new WeakSet(), expanded = new Set(), referenced = new Set(), work = [];
+    let queueTruncated = false;
+    const push = (blocks, depth) => {
+        for (const block of blocks || []) {
+            if (work.length >= 50000) { queueTruncated = true; break; }
+            work.push({block, depth});
+        }
+    };
+    for (const object of project.objects || []) for (const thread of object.script || []) {
+        if (Array.isArray(thread) && isBlock(thread[0]) && thread[0].type.startsWith('when_')) push(thread, 0);
+    }
+    const result = {nodes:0,numericOps:0,drawingSites:0,listReads:0,maxLoopDepth:0,referencedListItems:0,truncated:false};
+    const drawing = new Set(['start_drawing','start_fill','stop_fill','brush_stamp']);
+    const readers = new Set(['value_of_index_from_list','length_of_list','is_included_in_list','index_of_list']);
+    while (work.length) {
+        if (result.nodes >= 50000) { result.truncated = true; break; }
+        const {block,depth} = work.pop();
+        if (!isBlock(block) || visited.has(block)) continue;
+        visited.add(block); result.nodes++;
+        if (block.type.startsWith('calc_')) result.numericOps++;
+        if (drawing.has(block.type)) result.drawingSites++;
+        if (readers.has(block.type)) {
+            result.listReads++;
+            for (const value of block.params || []) if (typeof value === 'string' && lists.has(value)) referenced.add(value);
+        }
+        if (block.type.startsWith('func_')) {
+            const id=block.type.slice(5), fn=functions.get(id);
+            if (fn && !expanded.has(id)) {
+                expanded.add(id);
+                for (const body of functionBodies(fn)) push(body,depth);
+                for (const thread of fn.content || []) for (const root of thread || []) {
+                    if (root?.type === 'function_create_value') push([root.params?.[1]],depth);
+                }
+            }
+        }
+        push(paramBlocks(block),depth);
+        const nextDepth=COUNT_LOOPS.has(block.type)||FRAME_LOOPS.has(block.type)?depth+1:depth;
+        result.maxLoopDepth=Math.max(result.maxLoopDepth,nextDepth);
+        for (const body of block.statements || []) push(body,nextDepth);
+    }
+    result.truncated ||= queueTruncated;
+    result.functions = expanded.size;
+    for (const id of referenced) result.referencedListItems+=lists.get(id);
+    return result;
+}
 
 /** 파싱된 project.json을 받아 복잡도 보고서를 돌려준다. */
 export function analyzeProject(project) {
@@ -390,6 +444,7 @@ export function analyzeProject(project) {
         recursive: ctx.recursive,
         unresolvedCalls: [...ctx.unresolvedCalls],
         analysisTruncated: ctx.truncated,
+        sourceWork: sourceWorkload(project),
     };
 
     const { tier, reasons } = decideTier(metrics);

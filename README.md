@@ -1,4 +1,4 @@
-# Dorongi (도롱이) v4.0.0
+# Dorongi (도롱이) v5.10.4
 
 > **엔트리(Entry) 작품을 독자적인 AOT 바이트코드 가상 머신(EniwanVM)과 WebGL 배치 렌더러로 변환하여 실행하는 브라우저 확장 프로그램**  
 > Developed under **Eniwan Studio** | Copyright (c) 2026 **Axolotl_rosi**  
@@ -27,19 +27,6 @@ Dorongi는 기존 엔트리 런타임의 브라우저 타이머 속도만 변경
 | **루프 제어** | 화면 갱신 주기(VSync)에 결합된 블록 틱 | **로직 갱신 주기(Logic Hz)와 화면 렌더 주기(Render Hz)의 독립 제어** |
 | **메모리 할당** | 틱당 블록 상태 객체 생성 및 GC 발생 | 평탄화된 TypedArray 기반 고정 레지스터 할당 (Allocation-Free Tick) |
 | **편집기 연동** | 저장된 프로젝트 다운로드 필요 | **`/ws` 편집기 인메모리 모델 직접 직렬화**로 미저장 코드 즉시 실행 |
-
-### 최근 강화 엔진 요약
-
-Dorongi 4.0.0의 가속은 단순히 FPS 제한을 높이는 방식이 아닙니다.
-
-- **전체 함수 단위 가속**: Entry 블록을 고정폭 ISA로 변환하고, 검증 가능한 수치·목록·3D 함수는 Structured Native 코드로 승격합니다. 실측 Ray Tracing 작품은 사용자 함수 24개 모두 네이티브 대상으로 컴파일됩니다.
-- **도로롱 모드**: `OP_YIELD`와 스레드 순서를 유지하면서 표시 가능한 한 화면 구간에 여러 완료 논리 틱을 처리합니다. 최근 틱 비용을 보고 다음 틱이 화면 예산을 넘길 가능성이 크면 시작하지 않습니다.
-- **긴 반복의 협력적 양보**: fast-loop를 사용하는 긴 네이티브 함수는 필요할 때 generator continuation으로 전환됩니다. 중첩 함수 호출을 지나서도 재개 지점을 보존하며, 논리 틱이 끝나기 전의 펜 버퍼는 완성 화면으로 공개하지 않습니다.
-- **화면 우선 계측**: 화면 제출 FPS, 실제 내용 갱신률, 완료 논리 틱률을 서로 다른 수치로 표시합니다. 화면만 반복 제출한 결과를 계산 성능으로 과장하지 않습니다.
-- **가변 렌더 품질**: CSS 무대와 입력 좌표는 그대로 두고 WebGL backing store와 펜 FBO만 100%·75%·50%로 조절합니다. 자동 모드는 CPU 계산 병목을 GPU 병목으로 오인하지 않도록 히스테리시스를 사용합니다.
-- **1~5단계 성능 프로필**: 모든 안정 최적화는 1단계부터 켜집니다. 단계는 기능을 빼는 스위치가 아니라 명령어, catch-up, 메모 캐시와 화면당 작업 예산의 상한을 해제합니다. 4단계는 대형 3D, 5단계는 극한 규모용입니다.
-
-재현 가능한 실작품 벤치마크와 측정 조건은 [성능 벤치마크](docs/PERFORMANCE_BENCHMARKS.md)에 기록합니다.
 
 ---
 
@@ -101,7 +88,12 @@ Dorongi는 지원하지 않는 기능이 포함된 작품을 무리하게 실행
 - `page/gate.js`가 컴파일 결과물을 검사하여 엔진에 적합하지 않은 경우 자동으로 정품 엔트리 런타임(iframe)으로 복원합니다.
 - 하단 컨트롤 바(Dock)의 **"엔트리 원본으로"** 버튼을 눌러 언제든 즉시 공식 실행기로 전환할 수 있습니다.
 
-### 2.7 실시간 모니터링 HUD 및 팝업
+### 2.7 로컬 `.ent` 자산 연동 & 환경 호환 UI
+- **로컬 `.ent` 꾸러미 지원 (`ent-file.js`, `file-ask.js`)**: 작업공간(`/ws`)이나 파일 질문에서 로컬 `.ent` 파일을 선택할 때 압축 내부의 이미지·사운드 자산을 직접 추출하여 누락 없이 실행합니다.
+- **실행 환경 제어 & 키보드 토스트 (`keyboard-toast.js`)**: 연산 단계(1~5단계), 배속(1x~16x), 도로롱 모드(멀티틱), 부스트 모드, TessVM/DutScript 호환 모드, 렌더링 해상도(`1` / `0.75` / `0.5`)를 설정 패널에서 실시간 조절할 수 있습니다.
+- **필수 업데이트 버전 확인 (`background.js`)**: 실행 전 `version.json`의 최소 요구 버전을 확인해 구버전 실행 시 첫 패널에서 업데이트를 안내하고 실행을 잠급니다.
+
+### 2.8 실시간 모니터링 HUD 및 팝업
 - 확장 프로그램 아이콘을 누르면 열리는 팝업에서 현재 실행 중인 프로젝트의 **FPS**, **프레임 소요 시간(ms)**, **로직 소요 시간(ms)**, **렌더 소요 시간(ms)**, **실행 티어(Tier 1~3 / Native)**, **초당 처리 명령어 수**를 실시간으로 확인할 수 있습니다.
 
 ---
@@ -110,20 +102,19 @@ Dorongi는 지원하지 않는 기능이 포함된 작품을 무리하게 실행
 
 | 항목 | 사양 및 구현 내용 |
 |---|---|
-| **제품 버전** | `4.0.0` |
+| **제품 버전** | `5.10.4` |
 | **확장 규격** | Chrome Manifest V3 (MV3) |
 | **지원 브라우저** | Chromium 기반 브라우저 (Google Chrome, Microsoft Edge, Whale, Brave 등) |
 | **대상 플랫폼** | `https://playentry.org/*` (작품 상세 페이지, 커뮤니티 뷰, `/ws` 편집기) |
-| **실행 엔진** | EniwanVM (독자 레지스터 머신 가상 머신) |
+| **실행 엔진** | EniwanVM (독자 레지스터 머신 가상 머신 + `numeric-islands.js` / `pixel-fast-path.js`) |
 | **컴파일러 구조** | AOT 바이트코드 컴파일러 (블록 AST → ISA 4-워드 튜플) |
-| **실행 티어** | Dual-Tier (Tier 1: Bytecode Register Machine, Tier 2: Structured Native JIT) |
-| **렌더링 백엔드** | WebGL 1.0/2.0 (`PolygonBatcher` + `SpritePass`) + DOM 오버레이 |
-| **화면 갱신 설정 (Render Hz)** | 30, 60, 120, 144, 240, Display VSync (`requestAnimationFrame`) |
-| **로직 갱신 설정 (Logic Hz)** | 30, 60, 120, 240, 무제한 (`performance.now()` 고정 타임스텝 누적기) |
-| **터보 설정** | 1x, 2x, 4x, 8x, Uncapped (무제한 명령어 예산) |
-| **요구 권한 (Permissions)** | `storage` (사용자 렌더/로직 Hz 설정 보관용) |
-| **호스트 권한 (Host Permissions)** | `https://playentry.org/*` (외부 도메인 무단 접근 없음) |
-| **외부 네트워크 통신** | **없음** (공식 엔트리 에셋 CDN 및 GraphQL 외의 제3자 외부 서버와 일체 통신하지 않음) |
+| **실행 티어** | Dual-Tier (Bytecode Register Machine + Structured Native JIT) |
+| **렌더링 백엔드** | WebGL 1.0/2.0 (`PolygonBatcher` + `SpritePass` + `ObjPreviewRenderer`) + DOM 오버레이 |
+| **화면 갱신 설정 (Render Mode)** | `auto`, `60`, `120`, `max` 및 해상도 스케일(`auto`, `1`, `0.75`, `0.5`) |
+| **연산 및 배속 제어** | 연산 단계 `0`(자동 추천)~`5`단계, 배속 `1x`~`16x`, 도로롱 모드, 연속 처리 |
+| **요구 권한 (Permissions)** | `storage` (사용자 실행·렌더링·음량 설정 로컬 보관용) |
+| **호스트 권한 (Host Permissions)** | `https://playentry.org/*`, `https://raw.githubusercontent.com/*` (필수 버전 확인용) |
+| **외부 네트워크 통신** | `raw.githubusercontent.com`의 정적 `version.json` 조회 외 제3자 서버로 사용자 데이터 전송 없음 |
 | **개발 언어** | JavaScript (ES Modules, WebGL GLSL) |
 | **호환성 안전장치** | `page/gate.js` 기반 사전 정적 판정 및 원본 iframe 폴백 |
 | **아키텍처 세부 문서** | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
@@ -219,7 +210,7 @@ Dorongi는 Chrome 웹스토어 외에도 GitHub 저장소에서 직접 다운로
 Dorongi는 사용자의 보안과 브라우저 무결성을 철저히 보호하도록 설계되었습니다:
 
 1. **최소 권한 원칙 (Principle of Least Privilege)**:
-   - 오직 사용자의 프레임레이트 및 배속 설정 저장을 위한 `storage` 권한과 대상 도메인(`https://playentry.org/*`)에 대한 실행 권한만을 요청합니다. 쿠키, 외부 네트워크, 북마크, 히스토리 등의 민감한 권한은 일체 요구하지 않습니다.
+   - 오직 사용자의 실행·렌더링 설정 로컬 저장을 위한 `storage` 권한, 대상 도메인(`https://playentry.org/*`) 실행 권한, 그리고 필수 업데이트 버전(`version.json`) 확인을 위한 `https://raw.githubusercontent.com/*` 읽기 권한만을 요청합니다. 쿠키, 북마크, 히스토리 등의 민감한 권한이나 개인정보 수집·전송은 일체 수행하지 않습니다.
 2. **격리 월드와 페이지 월드의 안전한 메시지 검증**:
    - 확장 프로그램 내부 통신(`content.js` ↔ `page/*.js`) 시 `event.source === window`와 `event.origin === location.origin`을 모두 검증하여 타사 악성 스크립트나 외부 샌드박스 프레임의 위조 메시지를 원천 차단합니다.
    - `chrome.runtime.onMessage` 핸들러는 `sender.id === chrome.runtime.id`를 대조하여 다른 확장 프로그램의 오인 호출을 차단합니다.

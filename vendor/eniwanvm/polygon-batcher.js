@@ -62,34 +62,36 @@ const COLOR_BYTE_OFFSET = 12;   // 앞 세 float(x,y,z)를 지난 자리
 
 const COLOR_CACHE = new Map();
 
-/** '#rrggbb' / '#rgb' / 'rgb(...)' 를 0~1 네 성분으로. 못 읽으면 흰색. */
+/** Hex / rgb / rgba를 0~1 네 성분으로. 못 읽으면 흰색. */
 export function colorFromCss(css, alpha = 1) {
     if (typeof css !== 'string') return [1, 1, 1, alpha];
     let cached = COLOR_CACHE.get(css);
     if (!cached) {
-        let r = 1, g = 1, b = 1;
+        let r = 1, g = 1, b = 1, cssAlpha = 1;
         const hex = css.trim();
-        if (/^#?[0-9a-f]{6}$/i.test(hex)) {
+        if (/^#?(?:[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) {
             const value = hex.startsWith('#') ? hex.slice(1) : hex;
             r = parseInt(value.slice(0, 2), 16) / 255;
             g = parseInt(value.slice(2, 4), 16) / 255;
             b = parseInt(value.slice(4, 6), 16) / 255;
-        } else if (/^#?[0-9a-f]{3}$/i.test(hex)) {
+            if (value.length === 8) cssAlpha = parseInt(value.slice(6, 8), 16) / 255;
+        } else if (/^#?(?:[0-9a-f]{3}|[0-9a-f]{4})$/i.test(hex)) {
             const value = hex.startsWith('#') ? hex.slice(1) : hex;
             r = parseInt(value[0] + value[0], 16) / 255;
             g = parseInt(value[1] + value[1], 16) / 255;
             b = parseInt(value[2] + value[2], 16) / 255;
+            if (value.length === 4) cssAlpha = parseInt(value[3] + value[3], 16) / 255;
         } else {
             const m = hex.match(/rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+))?/i);
             if (m) {
                 r = Number(m[1]) / 255; g = Number(m[2]) / 255; b = Number(m[3]) / 255;
-                if (m[4] !== undefined) alpha = Number(m[4]);
+                if (m[4] !== undefined) cssAlpha = Number(m[4]);
             }
         }
-        cached = [r, g, b];
+        cached = [r, g, b, cssAlpha];
         if (COLOR_CACHE.size < 512) COLOR_CACHE.set(css, cached);
     }
-    return [cached[0], cached[1], cached[2], alpha];
+    return [cached[0], cached[1], cached[2], alpha * cached[3]];
 }
 
 export class PolygonBatcher {
@@ -331,6 +333,73 @@ export class PolygonBatcher {
         i[o] = base; i[o + 1] = base + 1; i[o + 2] = base + 2;
         i[o + 3] = base; i[o + 4] = base + 2; i[o + 5] = base + 3;
         this.indexCount = o + 6;
+    }
+
+    /** Packed pixel commands -> staging VBO, without temporary color arrays. */
+    appendPixelCommands(commands, count, fillPayloads = []) {
+        let quads = 0;
+        let segments = 0;
+        const pushQuad = (x0, y0, x1, y1, r, g, b, a) => {
+            this._reserve(4, 6);
+            const base = this.vertexCount;
+            const v = this.vertices;
+            const z = this.depth;
+            let vo = base * FLOATS_PER_VERTEX;
+            v[vo] = x0; v[vo + 1] = y0; v[vo + 2] = z; v[vo + 3] = r; v[vo + 4] = g; v[vo + 5] = b; v[vo + 6] = a; vo += FLOATS_PER_VERTEX;
+            v[vo] = x1; v[vo + 1] = y0; v[vo + 2] = z; v[vo + 3] = r; v[vo + 4] = g; v[vo + 5] = b; v[vo + 6] = a; vo += FLOATS_PER_VERTEX;
+            v[vo] = x1; v[vo + 1] = y1; v[vo + 2] = z; v[vo + 3] = r; v[vo + 4] = g; v[vo + 5] = b; v[vo + 6] = a; vo += FLOATS_PER_VERTEX;
+            v[vo] = x0; v[vo + 1] = y1; v[vo + 2] = z; v[vo + 3] = r; v[vo + 4] = g; v[vo + 5] = b; v[vo + 6] = a;
+            const inds = this.indices;
+            let io = this.indexCount;
+            inds[io] = base; inds[io + 1] = base + 1; inds[io + 2] = base + 2;
+            inds[io + 3] = base; inds[io + 4] = base + 2; inds[io + 5] = base + 3;
+            this.vertexCount = base + 4;
+            this.indexCount = io + 6;
+        };
+        for (let n = 0; n < count; n += 1) {
+            const o = n * 10;
+            const type = commands[o];
+            const r = commands[o + 6], g = commands[o + 7];
+            const b = commands[o + 8], a = commands[o + 9];
+            if (type === 1) {
+                const half = commands[o + 5] / 2;
+                pushQuad(commands[o + 1], commands[o + 2] - half,
+                    commands[o + 3], commands[o + 2] + half, r, g, b, a);
+                quads += 1;
+            } else if (type === 2) {
+                const x0 = commands[o + 1], y0 = commands[o + 2];
+                const x1 = commands[o + 3], y1 = commands[o + 4];
+                const dx = x1 - x0, dy = y1 - y0;
+                const len = Math.sqrt(dx * dx + dy * dy);
+                const width = commands[o + 5];
+                if (!(len > 0) || !(width > 0)) continue;
+                const half = width / 2;
+                const nx = (-dy / len) * half, ny = (dx / len) * half;
+                this._reserve(4, 6);
+                const base = this.vertexCount;
+                const v = this.vertices, z = this.depth;
+                const xy = [x0 + nx, y0 + ny, x1 + nx, y1 + ny,
+                    x1 - nx, y1 - ny, x0 - nx, y0 - ny];
+                let vo = base * FLOATS_PER_VERTEX;
+                for (let k = 0; k < 4; k += 1) {
+                    v[vo] = xy[k * 2]; v[vo + 1] = xy[k * 2 + 1]; v[vo + 2] = z;
+                    v[vo + 3] = r; v[vo + 4] = g; v[vo + 5] = b; v[vo + 6] = a;
+                    vo += FLOATS_PER_VERTEX;
+                }
+                const inds = this.indices;
+                let io = this.indexCount;
+                inds[io] = base; inds[io + 1] = base + 1; inds[io + 2] = base + 2;
+                inds[io + 3] = base; inds[io + 4] = base + 2; inds[io + 5] = base + 3;
+                this.vertexCount = base + 4; this.indexCount = io + 6;
+                segments += 1;
+            } else if (type === 3) {
+                const points = fillPayloads[commands[o + 1] | 0];
+                if (points) this.convexPolygon(points, [r, g, b, a]);
+            } else if (type === 4) {
+                this.circle(commands[o + 1], commands[o + 2], commands[o + 5], [r, g, b, a], 8);
+            }
+        }
+        return { quads, segments };
     }
 
     /** 삼각형 하나 — 3버텍스 + 3인덱스. */

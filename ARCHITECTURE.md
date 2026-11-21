@@ -1,6 +1,6 @@
 # Dorongi (EniwanVM) Technical Architecture
 
-This document describes the internal architecture, compiler pipeline, virtual machine execution engine, rendering pipeline, and security model of **Dorongi v4.0.0**.
+This document describes the internal architecture, compiler pipeline, virtual machine execution engine, rendering pipeline, and security model of **Dorongi v5.10.4**.
 
 ---
 

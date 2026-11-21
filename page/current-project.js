@@ -6,7 +6,37 @@
  * avoids downloading the last published copy through GraphQL.
  */
 
+import { readEntFile } from './ent-file.js';
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let capturedEnt = null;
+let capturedAssetUrls = [];
+
+/**
+ * content script가 document_start에서 붙잡은 로컬 .ent Blob URL을 등록한다.
+ * Entry.toJSON()은 temp/... 경로만 남기므로 압축 꾸러미를 여기서 직접 풀어야
+ * 체스말·조이스틱·피아노 샘플과 같은 로컬 자산이 사라지지 않는다.
+ */
+export async function setCapturedEntSource(url, name = 'Entry project.ent', size = 0) {
+    if (typeof url !== 'string' || !url.startsWith('blob:')) return null;
+    if (Number(size) > 50 * 1024 * 1024) throw new Error('로컬 .ent 파일이 50MB 상한을 넘습니다');
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`로컬 .ent를 읽지 못했습니다 (${response.status})`);
+    const result = await readEntFile(await response.blob());
+    for (const old of capturedAssetUrls) URL.revokeObjectURL(old);
+    capturedAssetUrls = result.assets?.urls || [];
+    capturedEnt = {
+        project: result.project,
+        name: String(name || 'Entry project.ent').replace(/\.ent$/i, ''),
+        source: 'local-ent',
+    };
+    return capturedEnt;
+}
+
+export function getCapturedEntProject() {
+    return capturedEnt;
+}
 
 function call(object, name, fallback) {
     try {
@@ -75,6 +105,7 @@ export function snapshotEntryProject(projectId, root = globalThis) {
 
 /** Wait briefly only in the editor, where Entry may still be initializing. */
 export async function readCurrentEntryProject(projectId, root = globalThis, timeoutMs = 1200) {
+    if (capturedEnt) return capturedEnt;
     const workspace = isWorkspacePage(root?.location);
     const deadline = Date.now() + (workspace ? Math.max(0, timeoutMs) : 0);
     let firstAttempt = true;

@@ -13,6 +13,7 @@
  */
 
 import { mountPlayer, COMPUTE_LEVELS } from './player.js';
+import { setCapturedEntSource } from './current-project.js';
 
 const HOST_SELECTOR = '[data-eniwanvm-project]';
 
@@ -21,6 +22,18 @@ const SETTINGS_MAX_CHARS = 4096;
 
 /** 작품 id → 올라간 실행기. 자리가 아니라 작품이 열쇠다(위 주석 참고). */
 const players = new Map();
+let activePath = location.pathname;
+const staleHosts = new WeakMap();
+const hostRoutes = new WeakMap();
+
+function releasePreviousRoute(path = location.pathname) {
+    if (path === activePath) return;
+    for (const host of document.querySelectorAll(HOST_SELECTOR)) {
+        if (hostRoutes.has(host)) staleHosts.set(host, host.dataset.eniwanvmProject);
+    }
+    unmountAll();
+    activePath = path;
+}
 
 const post = (message) => window.postMessage(message, location.origin);
 
@@ -47,8 +60,9 @@ function sanitizeSettings(raw) {
         renderMode: pick(s.renderMode, ['auto', '60', '120', 'max'], 'auto'),
         renderQuality: pick(s.renderQuality, ['auto', '1', '0.75', '0.5'], 'auto'),
         tessMode: pick(s.tessMode, ['auto', 'on', 'off'], 'auto'),
-        dutMode: s.dutMode === true,
+        dutMode: pick(s.dutMode === true ? 'on' : s.dutMode === false ? 'off' : s.dutMode, ['auto', 'on', 'off'], 'auto'),
         dororongMode: s.dororongMode === true,
+        preserveLoopYield: s.preserveLoopYield === true,
         axolotlMode: s.axolotlMode === true,
         diagnostics: s.diagnostics === true,
         volume: Number.isFinite(Number(s.volume))
@@ -67,10 +81,14 @@ function readSettings(host) {
 }
 
 function scan() {
+    releasePreviousRoute();
     /** 지금 문서에 있는 자리들. 같은 작품의 자리가 둘이면 먼저 것만 쓴다. @type {Map<string, HTMLElement>} */
     const live = new Map();
     for (const host of document.querySelectorAll(HOST_SELECTOR)) {
         const id = host.dataset.eniwanvmProject;
+        const previous = hostRoutes.get(host);
+        if (staleHosts.get(host) === id && previous?.path !== activePath) continue;
+        if (!previous || previous.id !== id) hostRoutes.set(host, { id, path: activePath });
         if (id && !live.has(id)) live.set(id, host);
     }
 
@@ -122,12 +140,21 @@ window.addEventListener('message', (event) => {
         scan();
         return;
     }
+    if (data.__eniwanvm === 'local-ent') {
+        setCapturedEntSource(data.url, data.name, data.size).then(() => {
+            for (const player of players.values()) player.reloadLocal?.();
+        }).catch(() => {});
+        return;
+    }
     if (data.__eniwanvm === 'unmount') {
         unmountAll();
         return;
     }
     if (data.__eniwanvm === 'settings') {
         const settings = sanitizeSettings(data.settings);
+        // A later remount must not reload the host's initial, stale toggles.
+        const encoded = JSON.stringify(settings);
+        for (const host of document.querySelectorAll(HOST_SELECTOR)) host.dataset.eniwanvmSettings = encoded;
         for (const player of players.values()) player.setSettings(settings);
         return;
     }
@@ -143,4 +170,14 @@ window.addEventListener('message', (event) => {
     }
 });
 
+// SPA routes can leave the old iframe/host connected during a transition.
+// DOM connectivity alone is insufficient to keep its VM alive.
+window.navigation?.addEventListener('currententrychange', () => scan());
+window.addEventListener('popstate', () => scan());
+const watchRoute = () => { if (location.pathname !== activePath) scan(); };
+let routeTimer = setInterval(watchRoute, 100);
+window.addEventListener('pagehide', () => { clearInterval(routeTimer); unmountAll(); });
+window.addEventListener('pageshow', event => {
+    if (event.persisted) { routeTimer = setInterval(watchRoute, 100); scan(); }
+});
 scan();

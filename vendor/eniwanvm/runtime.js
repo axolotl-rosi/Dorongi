@@ -24,12 +24,13 @@
  */
 
 import { analyzeProject, TIER_THRESHOLDS } from './analyzer.js';
-import { compileProject } from './compiler.js';
+import { compileProject, normalizeDutProfile } from './compiler.js';
 import { EniwanVM, batcherSink } from './vm-core.js';
 import { PolygonBatcher, colorFromCss } from './polygon-batcher.js';
+import { PixelSurfaceBatcher } from './pixel-fast-path.js';
 import {
-    SpritePass, TextureCache, PenFramebuffer, drawLayeredScene, pictureSources,
-    pickObjectAt,
+    SpritePass, TextureCache, PenFramebuffer, OpenFillCache, drawLayeredScene, pictureSources,
+    pickEntityAt,
 } from './sprite-pass.js';
 import {
     HOST_CLIPBOARD, HOST_CURSOR, HOST_POINTER_LOCKED, HOST_MOUSE_DOWN, HOST_IS_TESSVM,
@@ -37,18 +38,37 @@ import {
 import { FeedGrowGame } from './feed-grow/core.js';
 import { FeedGrowRenderer } from './feed-grow/renderer.js';
 import { ObjPreviewRenderer } from './obj-preview.js';
+import { WorkerVMClient, replayCommandStream } from './worker-bridge.js';
 
 export const STAGE_WIDTH = 480;
 export const STAGE_HEIGHT = 270;
 
 /** Stable profiles share one optimized execution path and only raise limits. */
 export const PERFORMANCE_PROFILES = Object.freeze([
-    Object.freeze({ level: 1, name: '고속 기본', stepBudget: 120_000, catchUpTicks: 8, frameWorkMs: 6, memoCacheLimit: 512 }),
-    Object.freeze({ level: 2, name: '상호작용', stepBudget: 220_000, catchUpTicks: 10, frameWorkMs: 8, memoCacheLimit: 1_024 }),
-    Object.freeze({ level: 3, name: '표준 고성능', stepBudget: 400_000, catchUpTicks: 16, frameWorkMs: 10, memoCacheLimit: 2_048 }),
-    Object.freeze({ level: 4, name: '대형 3D', stepBudget: 800_000, catchUpTicks: 20, frameWorkMs: 15, memoCacheLimit: 4_096 }),
-    Object.freeze({ level: 5, name: '극한 안정', stepBudget: 1_600_000, catchUpTicks: 24, frameWorkMs: 16, memoCacheLimit: 8_192 }),
+    Object.freeze({ level: 1, name: '고속 기본', stepBudget: 300_000, catchUpTicks: 8, frameWorkMs: 12, memoCacheLimit: 512 }),
+    Object.freeze({ level: 2, name: '상호작용', stepBudget: 500_000, catchUpTicks: 10, frameWorkMs: 14, memoCacheLimit: 1_024 }),
+    Object.freeze({ level: 3, name: '표준 고성능', stepBudget: 800_000, catchUpTicks: 16, frameWorkMs: 15, memoCacheLimit: 2_048 }),
+    Object.freeze({ level: 4, name: '대형 3D', stepBudget: 1_200_000, catchUpTicks: 20, frameWorkMs: 16, memoCacheLimit: 4_096 }),
+    Object.freeze({ level: 5, name: '극한 안정', stepBudget: 2_000_000, catchUpTicks: 24, frameWorkMs: 16, memoCacheLimit: 8_192 }),
 ]);
+
+export function nativeContinuationDecision(lastTickMs, frameWorkMs, previousSamples = 0) {
+    // Continuations protect the UI from truly long synchronous loops. Enabling
+    // them merely because a performance mode is selected makes ordinary loops
+    // pay generator/yield restoration overhead and can halve useful TPS.
+    // A 16–30ms complete raster tick is still substantially faster than
+    // splitting the same native loop across several generator resumptions.
+    // Switch only after repeated, visibly blocking ticks.
+    const threshold = Math.max(40, (Number(frameWorkMs) || 0) * 2.5);
+    const samples = Number(lastTickMs) >= threshold ? previousSamples + 1 : 0;
+    return { samples, enable: samples >= 2, threshold };
+}
+
+export function continuationWorkBudget(lastRaf, interval, now, reserve = 2) {
+    if (!Number.isFinite(lastRaf)) return 4;
+    const remaining = interval - Math.max(0, now - lastRaf) - reserve;
+    return remaining >= 1 ? Math.min(4, remaining) : 0;
+}
 
 export function performanceProfile(level) {
     const index = Math.max(0, Math.min(
@@ -58,10 +78,14 @@ export function performanceProfile(level) {
     return PERFORMANCE_PROFILES[index];
 }
 
-export function stableOptimizerReport(profile) {
+export function stableOptimizerReport(profile, { dororongMode = false, axolotlMode = false, turbo = 1, workerVm = false } = {}) {
     return {
         level: profile.level,
         profile: profile.name,
+        dororongMode: Boolean(dororongMode),
+        axolotlMode: Boolean(axolotlMode),
+        turbo: Number(turbo) || 1,
+        workerVm: Boolean(workerVm),
         structuredNative: true,
         numericSpecialization: true,
         loopTco: true,
@@ -69,6 +93,13 @@ export function stableOptimizerReport(profile) {
         polygonBatching: true,
         gpuMeshRetained: true,
         doubleBufferedPen: true,
+        activePaths: {
+            dororongBatch: Boolean(dororongMode || axolotlMode),
+            axolotlAggressiveBatch: Boolean(axolotlMode),
+            runAhead: Boolean(axolotlMode),
+            nativeContinuationEligible: Boolean(dororongMode || axolotlMode),
+            workerVm: Boolean(workerVm),
+        },
         limits: {
             stepBudget: profile.stepBudget,
             catchUpTicks: profile.catchUpTicks,
@@ -92,33 +123,144 @@ const LETTERBOX_COLOR = [0.043, 0.07, 0.125, 1.0];
  * 같은 소리가 겹쳐 날 수 있으므로 끝난 요소를 **재사용**한다 — 소리마다 새
  * `Audio`를 만들면 총알 소리 한 번에 수백 개가 쌓여 탭이 버벅인다.
  */
-class SoundPlayer {
+export class SoundPlayer {
     constructor(origin = '') {
         this.origin = origin;
-        this.pool = [];
         this.volume = 1;
         this.masterVolume = 1;
         this.muted = false;
+        this.audioCtx = null;
+        this.buffers = new Map(); // url -> AudioBuffer
+        this.bufferPromises = new Map(); // url -> Promise<AudioBuffer>
+        this.failedWebAudio = new Set();
+        this.activeNodes = new Set(); // Set<{ source, gainNode, isBgm, url }>
+        this.pendingPlays = []; // 브라우저 자동재생 잠금 시 unlock 후 재생할 대기열
+        this.pool = []; // HTML5 Audio 태그 fallback 풀
+        this.runtimePaused = false;
+        // stop/load/dispose마다 올라가는 재생 세대. fetch/decode가 끝난 뒤의 지연
+        // 재생은 요청 시점의 세대와 같을 때만 시작한다 — 아니면 정지 뒤에 음악이
+        // 되살아난다.
+        this.generation = 0;
+        this.disposed = false;
+        this._pausedPlays = []; // 일시정지 중에 도착한 재생(resume 때 시작)
+        this._unlockListeners = null;
+
+        try {
+            const AudioContextClass = globalThis.AudioContext || globalThis.webkitAudioContext;
+            if (AudioContextClass) this.audioCtx = new AudioContextClass();
+        } catch { /* AudioContext 미지원 환경 */ }
+
+        this._setupAutoUnlock();
+    }
+
+    _setupAutoUnlock() {
+        if (this._unlockListeners) return;
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+        const unlock = () => {
+            if (this.disposed) { this._removeUnlockListeners(); return; }
+            if (this.runtimePaused) return;
+            this.unlock();
+            if (this.audioCtx && this.audioCtx.state === 'running') {
+                this._removeUnlockListeners();
+            }
+        };
+        this._unlockListeners = unlock;
+        window.addEventListener('pointerdown', unlock, true);
+        window.addEventListener('keydown', unlock, true);
+        window.addEventListener('click', unlock, true);
+    }
+
+    _removeUnlockListeners() {
+        const unlock = this._unlockListeners;
+        if (!unlock || typeof window === 'undefined') return;
+        window.removeEventListener('pointerdown', unlock, true);
+        window.removeEventListener('keydown', unlock, true);
+        window.removeEventListener('click', unlock, true);
+        this._unlockListeners = null;
+    }
+
+    /**
+     * 작품을 떠날 때 부른다. 세대를 올려 아직 안 끝난 fetch/decode의 재생을
+     * 무효화하고, 전역 unlock 리스너와 AudioContext를 정리한다.
+     */
+    dispose() {
+        this.disposed = true;
+        this.stopAll();
+        this._removeUnlockListeners();
+        for (const a of this.pool) {
+            try { a.pause(); a.removeAttribute?.('src'); a.load?.(); } catch {}
+        }
+        this.pool.length = 0;
+        const ctx = this.audioCtx;
+        this.audioCtx = null;
+        if (ctx && typeof ctx.close === 'function' && ctx.state !== 'closed') {
+            void ctx.close().catch(() => {});
+        }
     }
 
     _url(src) {
         return src && src.startsWith('/uploads/') ? `${this.origin}${src}` : src;
     }
 
-    /** 작품 시작 전에 소리를 내려받고 메타데이터까지 준비한다. */
+    /** 작품 시작 전에 소리를 내려받고 AudioBuffer로 사전 디코딩한다. */
     async preload(sources) {
         const unique = [...new Set((sources || []).filter(Boolean))];
         let loaded = 0, failed = 0;
-        await Promise.all(unique.map((src) => new Promise((resolve) => {
-            const url = this._url(src);
+        const concurrency = 8;
+        const queue = [...unique];
+
+        const worker = async () => {
+            while (queue.length > 0) {
+                const src = queue.shift();
+                const url = this._url(src);
+                if (this.buffers.has(url)) {
+                    loaded += 1;
+                    continue;
+                }
+                let decoded = false;
+                if (this.audioCtx && typeof fetch === 'function') {
+                    try {
+                        const resp = await fetch(url);
+                        if (resp.ok) {
+                            const arrayBuf = await resp.arrayBuffer();
+                            const audioBuf = await this.audioCtx.decodeAudioData(arrayBuf);
+                            this.buffers.set(url, audioBuf);
+                            decoded = true;
+                            loaded += 1;
+                        }
+                    } catch {
+                        /* fetch/decode 실패 시 HTML5 Audio fallback 시도 */
+                    }
+                }
+                if (!decoded) {
+                    try {
+                        await this._preloadHtml5Audio(url);
+                        loaded += 1;
+                    } catch {
+                        failed += 1;
+                    }
+                }
+            }
+        };
+
+        const workers = Array.from({ length: Math.min(concurrency, queue.length) }, worker);
+        await Promise.all(workers);
+        return { loaded, failed };
+    }
+
+    _preloadHtml5Audio(url) {
+        return new Promise((resolve, reject) => {
+            if (typeof Audio === 'undefined') return resolve();
             let audio = this.pool.find((a) => a._eniwanSrc === url);
             if (!audio) {
+                if (this.pool.length >= 64) return resolve();
                 audio = new Audio();
                 audio.preload = 'auto';
                 audio._eniwanSrc = url;
                 audio.src = url;
                 this.pool.push(audio);
             }
+            if (audio.readyState >= 1) return resolve();
             let done = false;
             const finish = (ok) => {
                 if (done) return;
@@ -127,54 +269,203 @@ class SoundPlayer {
                 audio.removeEventListener('canplaythrough', ready);
                 audio.removeEventListener('loadedmetadata', ready);
                 audio.removeEventListener('error', bad);
-                if (ok) loaded += 1; else failed += 1;
-                resolve();
+                if (ok) resolve(); else reject(new Error('HTML5 audio load failed'));
             };
             const ready = () => finish(true);
             const bad = () => finish(false);
-            const timer = setTimeout(() => finish(audio.readyState >= 1), 10_000);
-            if (audio.readyState >= 1) finish(true);
-            else {
-                audio.addEventListener('canplaythrough', ready, { once: true });
-                audio.addEventListener('loadedmetadata', ready, { once: true });
-                audio.addEventListener('error', bad, { once: true });
-                audio.load();
-            }
-        })));
-        return { loaded, failed };
+            const timer = setTimeout(() => finish(audio.readyState >= 1), 8_000);
+            audio.addEventListener('canplaythrough', ready, { once: true });
+            audio.addEventListener('loadedmetadata', ready, { once: true });
+            audio.addEventListener('error', bad, { once: true });
+            audio.load();
+        });
+    }
+
+    /**
+     * Register local archive sounds before the launch-button gesture. Blob
+     * URLs are intentionally not decoded up front (Piano Roll can contain
+     * 100+ samples), but creating their media elements now lets `unlock()`
+     * perform a synchronous HTMLMediaElement play inside that gesture.
+     */
+    primeBlobSources(srcs) {
+        if (typeof Audio === 'undefined') return;
+        for (const audio of this.pool) {
+            if (!String(audio._eniwanSrc || '').startsWith('blob:')) continue;
+            try { audio.pause(); audio.removeAttribute?.('src'); audio.load?.(); } catch {}
+        }
+        this.pool = this.pool.filter((audio) => !String(audio._eniwanSrc || '').startsWith('blob:'));
+        // Local extension blobs keep the Edge-compatible media-element route.
+        // preload=none avoids decoding every Piano sample before playback.
+        const seen = new Set();
+        for (const src of srcs || []) {
+            const url = this._url(src);
+            if (!url.startsWith('blob:') || seen.has(url)) continue;
+            seen.add(url);
+            const audio = new Audio();
+            audio.preload = 'none';
+            audio._eniwanSrc = url;
+            audio.src = url;
+            this.pool.push(audio);
+        }
     }
 
     /** 동작 0=재생 1=모두멈춤 2=크기 3=오브젝트 4=속도 5=BGM 6=BGM멈춤. */
     handle(action, src, volume, _name, from = 0, dur = 0, _owner = -1, speed = 1) {
         this.volume = Math.max(0, Math.min(100, volume)) / 100;
+        const currentGain = this.muted ? 0 : this.volume * this.masterVolume;
+
+        // 2: 볼륨 변경
         if (action === 2) {
-            for (const a of this.pool) a.volume = this.muted ? 0 : this.volume * this.masterVolume;
+            for (const item of this.activeNodes) {
+                try {
+                    item.gainNode.gain.setValueAtTime(currentGain, this.audioCtx?.currentTime || 0);
+                } catch {}
+            }
+            for (const a of this.pool) a.volume = currentGain;
             return;
         }
+
+        // 4: 재생 속도 변경
         if (action === 4) {
-            for (const a of this.pool) a.playbackRate = Math.max(0.5, Math.min(2, speed));
+            const clampedSpeed = Math.max(0.5, Math.min(2, speed));
+            for (const item of this.activeNodes) {
+                try {
+                    item.source.playbackRate.setValueAtTime(clampedSpeed, this.audioCtx?.currentTime || 0);
+                } catch {}
+            }
+            for (const a of this.pool) a.playbackRate = clampedSpeed;
             return;
         }
-        // 3(이 오브젝트의 소리만)도 지금은 전부 멈춘다. 오브젝트별로 가르려면
-        // 재생마다 주인을 적어 둬야 하는데, 그건 소리가 실제로 겹치는 작품을
-        // 보고 나서 넓히는 게 맞다 — 지금 반만 맞게 가르면 더 헷갈린다.
+
+        // 6: BGM만 멈춤
         if (action === 6) {
-            for (const a of this.pool) if (a._eniwanBgm) {
-                a.pause(); a.currentTime = 0; a.loop = false; a._eniwanBgm = false;
+            for (const item of [...this.activeNodes]) {
+                if (item.isBgm) {
+                    try { item.source.stop(); } catch {}
+                    this.activeNodes.delete(item);
+                }
+            }
+            for (const a of this.pool) {
+                if (a._eniwanBgm) {
+                    a.pause(); a.currentTime = 0; a.loop = false; a._eniwanBgm = false;
+                }
             }
             return;
         }
+
+        // 1 또는 3: 모든 소리 멈춤
         if (action === 1 || action === 3) {
+            this.generation += 1;
+            for (const item of [...this.activeNodes]) {
+                try { item.source.stop(); } catch {}
+            }
+            this.activeNodes.clear();
             for (const a of this.pool) { a.pause(); a.currentTime = 0; }
+            this.pendingPlays.length = 0;
+            this._pausedPlays.length = 0;
             return;
         }
+
         if (action !== 0 && action !== 5 || !src) return;
-        // 도메인은 **엔트리 서버 규칙 경로에만** 붙인다. 로컬 `.ent`의 소리는
-        // 호스트가 `/api/ent-asset/…`로 내주므로, 거기에 붙이면 404가 된다.
         const url = this._url(src);
+
+        // Web Audio API 버퍼가 있는 경우: 고속 저지연 무제한 다중 발음(polyphony) 재생
+        const localBlob = url.startsWith('blob:');
+        const buffer = localBlob ? null : this.buffers.get(url);
+        // .ent 내부 음원은 blob:뿐 아니라 로컬 asset bridge(`/api/ent-asset/...`)
+        // 주소로도 들어온다. 첫 재생 명령이 preload/decode보다 먼저 도착하면
+        // 어느 주소든 디코딩을 기다린 뒤 동일 명령을 다시 실행해야 한다.
+        if (!localBlob && this.audioCtx && !buffer && !this.failedWebAudio.has(url)) {
+            let pending = this.bufferPromises.get(url);
+            if (!pending) {
+                pending = fetch(url)
+                    .then((resp) => {
+                        if (!resp.ok) throw new Error(`audio fetch ${resp.status}`);
+                        return resp.arrayBuffer();
+                    })
+                    .then((bytes) => this.audioCtx.decodeAudioData(bytes))
+                    .then((decoded) => {
+                        this.buffers.set(url, decoded);
+                        this.bufferPromises.delete(url);
+                        return decoded;
+                    })
+                    .catch((error) => {
+                        this.bufferPromises.delete(url);
+                        this.failedWebAudio.add(url);
+                        throw error;
+                    });
+                this.bufferPromises.set(url, pending);
+            }
+            const requestGeneration = this.generation;
+            void pending.then(() => {
+                if (this.disposed || requestGeneration !== this.generation) return;
+                this.handle(action, src, volume, _name, from, dur, _owner, speed);
+            }).catch(() => {
+                if (this.disposed || requestGeneration !== this.generation) return;
+                // decode가 실패한 브라우저에서는 기존 HTMLAudio fallback으로 재시도한다.
+                this.handle(action, src, volume, _name, from, dur, _owner, speed);
+            });
+            return;
+        }
+        // Blob URLs originate from the imported .ent archive. HTMLAudio owns
+        // that URL directly and has proved more reliable across Chrome/Edge
+        // extension page worlds than routing it through fetch + AudioBuffer.
+        // Server/data URLs keep the low-latency Web Audio path.
+        if (this.audioCtx && buffer) {
+            const playGeneration = this.generation;
+            const playFn = () => {
+                if (!this.audioCtx || this.disposed || playGeneration !== this.generation) return;
+                // 일시정지 중에 도착한 재생은 resume 때까지 미룬다. 여기서 context를
+                // 되살리면 정지/일시정지한 작품에서 소리가 새어 나온다.
+                if (this.runtimePaused) { this._pausedPlays.push(playFn); return; }
+                try {
+                    if (this.audioCtx.state === 'suspended') {
+                        void this.audioCtx.resume().catch(() => {});
+                    }
+                    const source = this.audioCtx.createBufferSource();
+                    const gainNode = this.audioCtx.createGain();
+                    source.buffer = buffer;
+                    source.playbackRate.value = Math.max(0.5, Math.min(2, speed));
+                    source.loop = action === 5;
+                    gainNode.gain.setValueAtTime(currentGain, this.audioCtx.currentTime);
+
+                    source.connect(gainNode);
+                    gainNode.connect(this.audioCtx.destination);
+
+                    const record = { source, gainNode, isBgm: action === 5, url };
+                    this.activeNodes.add(record);
+
+                    source.onended = () => {
+                        this.activeNodes.delete(record);
+                    };
+
+                    const offset = Math.max(0, from);
+                    if (dur > 0) {
+                        source.start(0, offset, dur);
+                    } else {
+                        source.start(0, offset);
+                    }
+                } catch {
+                    /* Web Audio 재생 실패 시 무시 */
+                }
+            };
+
+            if (this.audioCtx.state === 'suspended' && !this.runtimePaused) {
+                void this.audioCtx.resume().then(() => {
+                    playFn();
+                }).catch(() => {
+                    this.pendingPlays.push(playFn);
+                });
+            } else {
+                playFn();
+            }
+            return;
+        }
+
+        // HTML5 Audio fallback
         let audio = this.pool.find((a) => a._eniwanSrc === url && (a.paused || a.ended));
         if (!audio) {
-            if (this.pool.length >= 32) return;      // 소리 폭주 상한
+            if (!localBlob && this.pool.length >= 64) return;
             audio = new Audio();
             audio.preload = 'auto';
             audio._eniwanSrc = url;
@@ -184,37 +475,144 @@ class SoundPlayer {
             audio._eniwanSrc = url;
             audio.src = url;
         }
-        audio.volume = this.muted ? 0 : this.volume * this.masterVolume;
+        audio.volume = currentGain;
         audio.playbackRate = Math.max(0.5, Math.min(2, speed));
         audio.loop = action === 5;
         audio._eniwanBgm = action === 5;
         audio.currentTime = from > 0 ? from : 0;
         if (dur > 0) {
-            // `N초 재생`·`A초부터 B초까지`는 길이가 정해져 있다. 자동 재생 정책
-            // 때문에 play()는 거부될 수 있으니 실패는 삼킨다(소리는 작품을
-            // 멈출 이유가 아니다).
             const stopAt = (from > 0 ? from : 0) + dur;
             const tick = () => {
-                if (audio.currentTime >= stopAt) { audio.pause(); audio.removeEventListener('timeupdate', tick); }
+                if (audio.currentTime >= stopAt) {
+                    audio.pause();
+                    audio.removeEventListener('timeupdate', tick);
+                }
             };
             audio.addEventListener('timeupdate', tick);
         }
+        if (this.audioCtx && this.audioCtx.state === 'suspended') {
+            void this.audioCtx.resume().catch(() => {});
+        }
         const played = audio.play();
-        if (played && typeof played.catch === 'function') played.catch(() => {});
+        if (played && typeof played.catch === 'function') {
+            played.catch((err) => {
+                if (err && err.name === 'NotAllowedError') {
+                    const retryOnce = () => {
+                        window.removeEventListener('pointerdown', retryOnce);
+                        window.removeEventListener('keydown', retryOnce);
+                        this.unlock();
+                        audio.play().catch(() => {});
+                    };
+                    window.addEventListener('pointerdown', retryOnce, { once: true });
+                    window.addEventListener('keydown', retryOnce, { once: true });
+                }
+            });
+        }
     }
 
     setMuted(muted) {
         this.muted = Boolean(muted);
-        for (const audio of this.pool) audio.volume = this.muted ? 0 : this.volume * this.masterVolume;
+        const currentGain = this.muted ? 0 : this.volume * this.masterVolume;
+        for (const item of this.activeNodes) {
+            try { item.gainNode.gain.setValueAtTime(currentGain, this.audioCtx?.currentTime || 0); } catch {}
+        }
+        for (const audio of this.pool) audio.volume = currentGain;
     }
 
     setMasterVolume(percent) {
         this.masterVolume = Math.max(0, Math.min(100, Number(percent) || 0)) / 100;
-        for (const audio of this.pool) audio.volume = this.muted ? 0 : this.volume * this.masterVolume;
+        const currentGain = this.muted ? 0 : this.volume * this.masterVolume;
+        for (const item of this.activeNodes) {
+            try { item.gainNode.gain.setValueAtTime(currentGain, this.audioCtx?.currentTime || 0); } catch {}
+        }
+        for (const audio of this.pool) audio.volume = currentGain;
+    }
+
+    /** 시작 버튼의 사용자 활성화 안에서 미리 호출해 브라우저 자동재생 잠금을 푼다. */
+    unlock() {
+        if (this.audioCtx && this.audioCtx.state === 'suspended') {
+            void this.audioCtx.resume().catch(() => {});
+        }
+        while (this.pendingPlays.length > 0) {
+            const fn = this.pendingPlays.shift();
+            try { fn(); } catch {}
+        }
+        // One synchronous media play unlocks this user-activated document.
+        // Playing every primed Piano sample here would start 100+ decodes on
+        // the launch click and recreate the loading stall.
+        for (const audio of this.pool) {
+            if (!audio.paused) continue;
+            audio.muted = true;
+            const played = audio.play();
+            const restore = () => {
+                audio.pause();
+                try { audio.currentTime = 0; } catch {}
+                audio.muted = false;
+                audio.volume = this.muted ? 0 : this.volume * this.masterVolume;
+            };
+            if (played && typeof played.then === 'function') played.then(restore, restore);
+            else restore();
+            break;
+        }
     }
 
     stopAll() {
-        for (const a of this.pool) { a.pause(); a.currentTime = 0; }
+        // 이미 걸려 있는 fetch/decode/resume 뒤의 재생을 모두 무효화한다.
+        this.generation += 1;
+        for (const item of [...this.activeNodes]) {
+            try { item.source.stop(); } catch {}
+        }
+        this.activeNodes.clear();
+        for (const a of this.pool) {
+            a.pause();
+            a.currentTime = 0;
+            a._eniwanPausedByRuntime = false;
+        }
+        this.pendingPlays.length = 0;
+        this._pausedPlays.length = 0;
+    }
+
+    /** Pause the project's audio clock together with the VM clock. */
+    pauseAll() {
+        if (this.runtimePaused) return;
+        this.runtimePaused = true;
+        if (this.audioCtx?.state === 'running') {
+            this._suspendPromise = this.audioCtx.suspend().catch(() => {});
+        }
+        for (const audio of this.pool) {
+            audio._eniwanPausedByRuntime = !audio.paused && !audio.ended;
+            if (audio._eniwanPausedByRuntime) audio.pause();
+        }
+    }
+
+    /** Continue only sounds that were active when the runtime was paused. */
+    resumeAll() {
+        if (!this.runtimePaused) return;
+        this.runtimePaused = false;
+        const context = this.audioCtx;
+        const resumeContext = () => {
+            if (context && context === this.audioCtx && !this.disposed && !this.runtimePaused && context.state !== 'closed') {
+                void context.resume().catch(() => {});
+            }
+        };
+        // suspend() may still be in flight when a tab becomes visible again.
+        // A state-only check can miss it and leave the audio clock suspended.
+        // Edge may require a fresh gesture after background suspension.
+        // Keep a gesture fallback armed without resuming a manually paused VM.
+        if (context && context.state !== 'running') this._setupAutoUnlock();
+        resumeContext();
+        if (this._suspendPromise) this._suspendPromise.then(resumeContext);
+        // 일시정지 중에 도착해 미뤄 둔 재생을 이제 시작한다.
+        const deferred = this._pausedPlays.splice(0);
+        for (const fn of deferred) {
+            try { fn(); } catch {}
+        }
+        for (const audio of this.pool) {
+            if (!audio._eniwanPausedByRuntime) continue;
+            audio._eniwanPausedByRuntime = false;
+            const played = audio.play();
+            if (played && typeof played.catch === 'function') played.catch(() => {});
+        }
     }
 }
 
@@ -258,6 +656,7 @@ export class EniwanRuntime {
         this.canvas = canvas;
         this.hooks = hooks;
         this.nativeTier = hooks.nativeTier !== false;
+        this.workerVmEnabled = hooks.workerVm === true;
 
         const gl = canvas.getContext('webgl', {
             alpha: false,
@@ -290,13 +689,50 @@ export class EniwanRuntime {
         // 오브젝트마다 투명 버퍼를 두어 `맨 앞으로/뒤로 보내기`와 작품의 원래
         // 레이어가 펜에도 그대로 적용되게 한다. 실제로 그리는 오브젝트만 만든다.
         this.penLayers = new Map();
+        this.openFills = new OpenFillCache(gl);
         this._activePenObject = null;
+        // Entry는 같은 오브젝트의 복제본 스레드를 블록 단위로 번갈아
+        // 진행한다. 한 틱에 여러 복제본이 `모두 지우기 → 그리기`를 실행할
+        // 때 지우기는 먼저 모이고 그리기는 뒤에 누적된다. Dorongi의
+        // yield 단위 실행에서 후속 clear가 앞 복제본의 선을 버리지 않게
+        // object/tick별 첫 clone clear만 실제 GPU clear로 내린다.
+        this._clonePenClearTicks = new Map();
 
         // VM의 그림 출력을 배처로 보낸다. `clear`만 바꿔 끼운다 — 기본 어댑터는
         // "프레임마다 다시 그린다"는 가정이라 아무것도 하지 않는다.
         // 글상자(`text_write`)는 sink로 오지 않는다 — VM이 `vm.texts`에 바로 쓴다.
         // 그래서 화면 표시는 UI가 `vm.texts`를 읽어서 한다.
-        const base = batcherSink(this.batcher, colorFromCss);
+        // Explicit experiment only; no automatic project-specific substitution.
+        this.pixelSurfaceTexture = null;
+        this.pixelSurfaceBatcher = hooks.pixelSurface === true ? new PixelSurfaceBatcher(this.batcher, {
+            getSize: () => { const { w, h } = this._penSize(); return { width: w, height: h }; },
+            present: surface => {
+                const gl = this.gl;
+                if (!this.pixelSurfaceTexture || this._pixelSurfaceWidth !== surface.width || this._pixelSurfaceHeight !== surface.height) {
+                    if (this.pixelSurfaceTexture) gl.deleteTexture(this.pixelSurfaceTexture);
+                    this.pixelSurfaceTexture = gl.createTexture();
+                    gl.bindTexture(gl.TEXTURE_2D, this.pixelSurfaceTexture);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, surface.width, surface.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                    this._pixelSurfaceWidth = surface.width; this._pixelSurfaceHeight = surface.height;
+                }
+                surface.uploadDirty(gl, this.pixelSurfaceTexture);
+                this.batcher.end();
+                this.spritePass.begin();
+                this.spritePass.draw(this.pixelSurfaceTexture, { x: 0, y: 0, w: STAGE_WIDTH, h: STAGE_HEIGHT,
+                    scaleX: 1, scaleY: 1, rotation: 0, regX: STAGE_WIDTH / 2, regY: STAGE_HEIGHT / 2,
+                    hsv: 0, bright: 0, alpha: 0 });
+                this.spritePass.end();
+                this.batcher.begin();
+                const layer = this._penLayer(this._activePenObject);
+                if (layer) layer.hasMeaningfulContent = true;
+            },
+        }) : null;
+        const base = batcherSink(this.batcher, colorFromCss, { pixelSurfaceBatcher: this.pixelSurfaceBatcher });
+        this.sinkBase = base;
         // 모양·소리는 엔트리 서버에 주소만 올라가 있다. 작품 안에서 돌 때는
         // 같은 출처라 그대로 쓰고, 바깥(대시보드)에서는 앞에 도메인을 붙인다.
         this.soundOrigin = hooks.soundOrigin || '';
@@ -325,6 +761,7 @@ export class EniwanRuntime {
                 // Entry's stamp block copies the current costume into the pen
                 // layer. It is not a round brush dab. Flush polygon commands,
                 // draw the costume into the same FBO, then resume the batch.
+                base.flush?.();
                 this.batcher.end();
                 this.spritePass.begin();
                 this.spritePass.draw(tex, {
@@ -338,18 +775,47 @@ export class EniwanRuntime {
                 this.spritePass.end();
                 this.batcher.begin();
             },
+            refinement: (action) => {
+                this._refinementPresentation(action);
+            },
+            frame: (action) => {
+                this._finishPenLayer();
+                const layer = this._penLayer(this._penOwner(), true);
+                if (action === 'begin') layer.beginPresentation();
+                if (action === 'end') {
+                    layer.presentationHeld = false;
+                    layer.commitCompleted();
+                }
+                this._applyViewport();
+            },
+            flush: () => base.flush?.(),
             text: penCall('text'),
             depth: penCall('depth'),
             depthTest: penCall('depthTest'),
             sound: (action, src, volume, name, from, dur, owner, speed) =>
                 this.sounds.handle(action, src, volume, name, from, dur, owner, speed),
             clear: () => {
+                // 이 판단은 batcher.discard()보다 반드시 먼저 와야 한다.
+                // _clearCurrentPen() 안에서 무시하면 이미 앞 clone의 선이
+                // CPU batch에서 폐기된 뒤라 Piano Roll이 계속 빈 화면이다.
+                if (this._shouldCoalesceClonePenClear()) return;
+                // 대기 중인 명령은 "현재 바인딩된 소유자"의 것이다. 지우는 대상이
+                // 다른 오브젝트면 그 명령은 버리면 안 된다 — 먼저 제출해 FBO에
+                // 확정한다(원 강체 물리엔진: 곡선 오브젝트의 지우기가 공의 채우기를
+                // 폐기해 공이 사라졌다). 같은 소유자일 때만 미제출분을 버린다.
+                if (this._penBound && this._activePenObject !== this._penOwner()) {
+                    this._finishPenLayer();
+                }
                 // 아직 올리지 않은 것은 버리고, 이미 올라간 픽셀은 그 자리에서 지운다.
                 // 다음 프레임으로 미루면 "지우기 → 그리기" 사이의 그림이 한 번 보인다.
                 // 지우는 것은 **펜 버퍼만**이다 — 모양은 펜 블록이 건드리지 않는다.
+                base.clear?.();
                 this.batcher.discard();
                 this._clearCurrentPen();
             },
+            onCloneCreate: (entity) => this._releaseClonePen(entity),
+            onCloneDelete: (entity) => this._releaseClonePen(entity),
+            onSceneChange: (prev, _next) => this._releaseScenePens(prev),
         };
 
         // 지금 펜 버퍼로 그리는 중인가. `brush_erase_all`은 틱 중에 올 수 있는데,
@@ -358,22 +824,32 @@ export class EniwanRuntime {
         this._penBound = false;
         this.viewport = null;       // 무대 비율을 지키는 GL 뷰포트(백킹스토어 픽셀)
         this.viewportCss = null;    // 같은 사각형의 CSS 픽셀판 — 마우스 변환용
+        this._watchCanvasSize();
         this.program = null;
         this.vm = null;
         this.nativeGame = null;
         this.nativeRenderer = null;
         this.objPreview = null;
         this.nativeKeys = new Uint8Array(256);
+        this.pendingWorkerKeys = [];
         this.gameLastNow = 0;
         this.analysis = null;
         this.compileMs = 0;
         this.filename = '';
         this.tessCompatibilityMode = 'auto';
         this.dutCompatibility = false;
+        this.dutStartupProbeOnly = false;
+        this.dutProfile = normalizeDutProfile(hooks.dutProfile);
+        this.wireframeMode = Boolean(hooks.wireframeMode);
         this.dororongMode = false;
         this.axolotlMode = false;
         this._dororongBatchActive = false;
+        this._dororongBatchesRun = 0;
         this.tessScrollPending = false;
+        // 일반 모드는 Entry의 반복 프레임 경계를 보존한다. 명시적인
+        // fast-loop marker만 컴파일러가 동기 반복으로 내린다.
+        this.preserveLoopYield = true;
+        this._rawProject = null;
 
         this.running = false;
         this.renderHz = 60;             // 0 = 제한 없음(Max)
@@ -386,13 +862,21 @@ export class EniwanRuntime {
         this._qualityFastSamples = 0;
         this._nativeSlowTickSamples = 0;
         this._lastContinuationTick = 0;
+        // Startup/import ticks are intentionally heavier and must not
+        // permanently downgrade the whole session to generator execution.
+        this._nativeContinuationObserveTick = 30;
         this.turbo = 1;
         this.computeLevel = 3;
         this.performanceProfile = performanceProfile(this.computeLevel);
         this.catchUpTicks = this.performanceProfile.catchUpTicks;
         this.stepBudget = this.performanceProfile.stepBudget;
         this.frameWorkMs = this.performanceProfile.frameWorkMs;
-        this.activeOptimizers = stableOptimizerReport(this.performanceProfile);
+        this.activeOptimizers = stableOptimizerReport(this.performanceProfile, {
+            dororongMode: this.dororongMode,
+            axolotlMode: this.axolotlMode,
+            turbo: this.turbo,
+            workerVm: this.workerVmEnabled,
+        });
 
         // mouseX/Y는 "커서가 무대 어디에 있나"(절대), deltaX/Y·wheel은
         // "지난 프레임 이후 얼마나 움직였나"(상대 누적)다. 1인칭 시점은
@@ -408,8 +892,14 @@ export class EniwanRuntime {
         this.pendingMouseRelease = false;
         this.pointerEdgeQueue = [];
         this.pointerDeliveredDown = false;
+        this.pointerEdgeSince = 0;
         this.lastClickedObject = -1;
+        this.lastClickedEntity = -1;
         this.startedAt = 0;
+        this._hasStarted = false;
+        this._lastRafTimestamp = NaN;
+        this._rafIntervalMs = 1000 / 60;
+        this._presentationReserveMs = 2;
         this.rafId = 0;
         this.interactionTimer = 0;
         this.interactionUntil = 0;
@@ -420,6 +910,7 @@ export class EniwanRuntime {
         this.minDrawGapMs = 0;
         this.framesDrawn = 0;
         this.contentUpdates = 0;
+        this.totalContentUpdates = 0;
         this.rafCalls = 0;
         this.ticksRun = 0;
         this.lastError = null;
@@ -429,15 +920,22 @@ export class EniwanRuntime {
 
         this.metrics = {
             fps: 0, presentationFps: 0, contentUpdateHz: 0, rafHz: 0, tickHz: 0,
+            completedTickHz: 0, simulationHz: 0,
             frameMs: 0, logicMs: 0, renderMs: 0,
             vertices: 0, triangles: 0, drawCalls: 0, stepsPerTick: 0,
             liveThreads: 0, overruns: 0,
+            computeLevel: this.computeLevel,
+            turbo: this.turbo,
+            dororongActive: this.dororongMode,
+            axolotlActive: this.axolotlMode,
+            dororongBatches: 0,
         };
     }
 
     /** project.json을 분석 → 컴파일 → VM 생성. 실행은 start()에서. */
     async load(project, filename = '') {
         this.stop();
+        this._hasStarted = false;
         this._nativeSlowTickSamples = 0;
         this._lastContinuationTick = 0;
         for (const layer of this.penLayers.values()) layer.dispose();
@@ -445,12 +943,18 @@ export class EniwanRuntime {
         this._activePenObject = null;
         this._penBound = false;
         this.filename = filename;
+        this._rawProject = project;
         this.analysis = analyzeProject(project);
 
         const t0 = performance.now();
-        this.program = compileProject(project);
+        this.program = compileProject(project, {
+            preserveLoopYield: this.preserveLoopYield,
+            dutProfile: this.dutProfile,
+            dutCompatibility: this.dutStartupProbeOnly ? false : this.dutCompatibility,
+        });
         this.textures.collectAlphaMasks = Boolean(this.program.usesTouching);
         this.compileMs = performance.now() - t0;
+        this._hasSamplingQuota = this.program.functions.some(fn => fn.nativeSamplingQuota && fn.nativeSource);
         if (this.objPreview) this.objPreview.dispose();
         this.objPreview = ObjPreviewRenderer.supports(this.program)
             ? new ObjPreviewRenderer(this.gl, this.program) : null;
@@ -470,9 +974,23 @@ export class EniwanRuntime {
             maxCallDepth: this.program.usesClones ? 1024 : 2048,
             memoCacheLimit: this.performanceProfile.memoCacheLimit,
             nativeTier: this.nativeTier,
+            preserveLoopYield: this.preserveLoopYield,
+            dutProfile: this.dutProfile,
+            dutCompatibility: this.dutCompatibility,
+            dutStartupProbeOnly: this.dutStartupProbeOnly,
+            wireframeMode: this.wireframeMode,
+            // Begin on the high-throughput synchronous native path. Runtime
+            // timing promotes genuinely blocking loops to continuations.
+            nativeContinuations: false,
         });
         this.vm.tickMultiplier = this.turbo;
         this.vm.axolotlMode = this.axolotlMode;
+        this.vm.dutCompatibility = this.dutCompatibility;
+        this.vm.dutStartupProbeOnly = this.dutStartupProbeOnly;
+        this.vm.dutProfile = this.program.dutProfile || this.dutProfile;
+        this.vm.wireframeMode = this.wireframeMode;
+        this.vm.preserveLoopYield = this.preserveLoopYield;
+        this.setTessCompatibility(this.tessCompatibilityMode);
         if (project && project.eniwanGame && project.eniwanGame.type === 'feed-grow-fish') {
             if (this.nativeRenderer) this.nativeRenderer.dispose();
             let GameClass = FeedGrowGame;
@@ -515,19 +1033,66 @@ export class EniwanRuntime {
         // 모양 그림은 **미리** 받는다. 블록이 모양을 바꾸는 순간에 받기 시작하면
         // 그 프레임은 빈 자리로 지나가고, 1초짜리 연출은 절반이 날아간다.
         // 실패해도 작품은 돌린다 — 못 받은 주소는 보고에 남는다(조용한 빈 화면 금지).
+        await this.textures.resolveTwinPictures(this.vm.objects);
         const srcs = pictureSources(this.vm.objects);
         const soundSrcs = soundSources(this.vm.objects);
-        const [result, soundResult] = await Promise.all([
+        this.sounds.primeBlobSources(soundSrcs);
+        // Small local projects usually have one BGM or a few effects.  If
+        // their first OP_PLAYSOUND starts blob fetch/decode on demand, Chrome
+        // can leave the launch gesture before decoding finishes and the one
+        // shot request is easily lost.  Decode small local sets before the
+        // launch button is enabled.  Piano-style sample banks remain lazy.
+        const uniqueBlobSoundSrcs = [...new Set(soundSrcs.filter((src) =>
+            String(src).startsWith('blob:')))];
+        const loaderSoundSrcs = [...new Set((this.program.resourceLoaderSounds || []).map(({objectIndex,soundId}) =>
+            this.vm.objects[objectIndex]?.sounds?.find(sound => sound.id === soundId)?.src).filter(Boolean))];
+        const loaderSoundSet = new Set(loaderSoundSrcs);
+        const eagerBlobSoundSrcs = uniqueBlobSoundSrcs.length <= 8
+            ? uniqueBlobSoundSrcs.filter(src => !loaderSoundSet.has(src)) : [];
+        // Imported archives already keep every sample in memory as a blob URL.
+        // Decoding all 88~134 Piano Roll keys up front duplicates that memory
+        // and burns CPU before most keys are ever played. Blob samples use the
+        // on-demand HTMLAudio path; only remote/data sources are warmed.
+        const warmSoundSrcs = soundSrcs.filter((src) => !String(src).startsWith('blob:') && !loaderSoundSet.has(src));
+        // Pictures are required for the first frame. A Piano Roll can carry
+        // more than one hundred samples, so waiting for every audio decode
+        // blocks the whole launch screen even though the visual project is
+        // ready. Warm audio in the background; handle() can play an undecoded
+        // sample through its direct HTMLAudio fallback in the meantime.
+        const [result, eagerSoundResult, loaderSoundResult] = await Promise.all([
             this.textures.preload(srcs),
-            this.sounds.preload(soundSrcs),
+            eagerBlobSoundSrcs.length
+                ? this.sounds.preload(eagerBlobSoundSrcs)
+                : Promise.resolve({ loaded: 0, failed: 0 }),
+            loaderSoundSrcs.length ? this.sounds.preload(loaderSoundSrcs) : Promise.resolve({ loaded: 0, failed: 0 }),
         ]);
-        this.assetReport = {
-            loaded: result.loaded + soundResult.loaded,
-            failed: result.failed + soundResult.failed,
+        this.vm.setResourcesReady(loaderSoundResult.failed === 0 && loaderSoundResult.loaded === loaderSoundSrcs.length);
+        eagerSoundResult.loaded += loaderSoundResult.loaded;
+        eagerSoundResult.failed += loaderSoundResult.failed;
+        const soundPreload = this.sounds.preload(warmSoundSrcs);
+    // Keep this report tied to this particular load. Audio warming finishes in
+    // the background and an older project must not overwrite the report of a
+    // newer project that was loaded in the meantime.
+    const assetReport = {
+            loaded: result.loaded + eagerSoundResult.loaded,
+            failed: result.failed + eagerSoundResult.failed,
             missing: Array.from(this.textures.failed.keys()),
             images: result,
-            sounds: soundResult,
+            sounds: {
+                loaded: eagerSoundResult.loaded,
+                failed: eagerSoundResult.failed,
+                pending: warmSoundSrcs.length,
+            },
         };
+    this.assetReport = assetReport;
+        void soundPreload.then((soundResult) => {
+      assetReport.loaded += soundResult.loaded;
+      assetReport.failed += soundResult.failed;
+      assetReport.sounds = { ...soundResult, pending: 0 };
+        }).catch(() => {
+      assetReport.failed += warmSoundSrcs.length;
+      assetReport.sounds = { loaded: 0, failed: warmSoundSrcs.length, pending: 0 };
+        });
         this.vm.spriteAlphaHitTest = (entity, stageX, stageY) => {
             const object = this.vm.objects[this.vm.entObject[entity]];
             const picture = object?.pictures?.[this.vm.entShape[entity]];
@@ -545,8 +1110,18 @@ export class EniwanRuntime {
             const localY = -sin * dx - cos * dy;
             const pixelX = localX / scaleX + this.vm.entRegX[entity];
             const pixelY = localY / scaleY + this.vm.entRegY[entity];
-            return this.textures.hitAlpha(picture.src, pixelX, pixelY);
+            return this.textures.hitAlpha(
+                picture.src,
+                pixelX,
+                pixelY,
+                picture.width || this.vm.entW[entity],
+                picture.height || this.vm.entH[entity],
+            );
         };
+        if (this.workerVmEnabled) {
+            if (this.workerClient) { this.workerClient.terminate(); this.workerClient = null; }
+            await this._initWorkerVm();
+        }
         return {
             analysis: this.analysis,
             program: this.program,
@@ -557,6 +1132,8 @@ export class EniwanRuntime {
 
     start() {
         if (!this.vm || this.running) return;
+        this._hasStarted = true;
+        this.sounds.resumeAll();
         this.running = true;
         this.startedAt = performance.now();
         // 멈춰 있던 동안의 시간이 한꺼번에 밀려 들어오지 않게 시계를 끊는다.
@@ -572,11 +1149,16 @@ export class EniwanRuntime {
 
     pause() {
         this.running = false;
+        this._penScanChannel?.port1.close();
+        this._penScanChannel?.port2.close();
+        this._penScanChannel = null;
+        this._penScanTaskPending = false;
         if (this.rafId) cancelAnimationFrame(this.rafId);
         this.rafId = 0;
         if (this.interactionTimer) clearTimeout(this.interactionTimer);
         this.interactionTimer = 0;
         this.interactionUntil = 0;
+        this.sounds.pauseAll();
     }
 
     stop() {
@@ -585,9 +1167,14 @@ export class EniwanRuntime {
         this.pendingMouseRelease = false;
         this.pointerEdgeQueue.length = 0;
         this.pointerDeliveredDown = false;
+        this.pointerEdgeSince = 0;
         this.input.mouseDown = false;
         // 멈췄는데 소리가 계속 나면 "안 멈췄다"로 보인다.
         this.sounds.stopAll();
+        if (this.workerClient) {
+            this.workerClient.reset();
+            this.workerFrameInFlight = false;
+        }
         if (this.vm) {
             this.vm.reset();
             this._clearFramebuffer();
@@ -604,12 +1191,18 @@ export class EniwanRuntime {
         if (!this.vm) return;
         const wasRunning = this.running;
         this.pause();
+        this.sounds.stopAll();
         this.pendingMousePress = false;
         this.pendingMouseRelease = false;
         this.pointerEdgeQueue.length = 0;
         this.pointerDeliveredDown = false;
+        this.pointerEdgeSince = 0;
         this.input.mouseDown = false;
         this.lastDrawAt = 0;
+        if (this.workerClient) {
+            this.workerClient.reset();
+            this.workerFrameInFlight = false;
+        }
         this.vm.reset();
         if (this.nativeGame) this.nativeGame.reset();
         this.batcher.resetStats();
@@ -622,18 +1215,144 @@ export class EniwanRuntime {
         if (this.vm) this.vm.logicHz = hz;
     }
 
+    _updateOptimizerReport() {
+        this.activeOptimizers = stableOptimizerReport(this.performanceProfile, {
+            dororongMode: this.dororongMode,
+            axolotlMode: this.axolotlMode,
+            turbo: this.turbo,
+            workerVm: this.workerVmEnabled,
+        });
+        this.activeOptimizers.activePaths.runAhead = Boolean(
+            (this.dororongMode || this.axolotlMode) && !this.preserveLoopYield
+            && !this.program?.usesTimeBasedScheduling);
+    }
+
+    async setWorkerVm(enabled = false) {
+        this.workerVmEnabled = enabled === true;
+        this._updateOptimizerReport();
+        if (this.workerVmEnabled) {
+            await this._initWorkerVm();
+        } else if (this.workerClient) {
+            this.workerClient.terminate();
+            this.workerClient = null;
+        }
+        if (typeof this._updateOptimizerReport === 'function') this._updateOptimizerReport();
+    }
+
+    async _initWorkerVm() {
+        if (!this.program || this.workerClient) return;
+        try {
+            let worker = null;
+            if (typeof Worker !== 'undefined') {
+                const workerUrl = new URL('./vm-worker.js', import.meta.url);
+                worker = new Worker(workerUrl, { type: 'module' });
+            } else if (typeof process !== 'undefined' && process.versions?.node) {
+                const { Worker: NodeWorker } = await import('node:worker_threads');
+                worker = new NodeWorker(new URL('./vm-worker.js', import.meta.url));
+            }
+            if (!worker) return;
+            this.workerClient = new WorkerVMClient(worker, {
+                onFrameReady: (msg) => this._onWorkerFrameReady(msg),
+                onError: (err) => {
+                    console.warn('[Dorongi] Worker VM error, falling back to main-thread VM:', err);
+                    if (this.workerClient) {
+                        this.workerClient.terminate();
+                        this.workerClient = null;
+                    }
+                    this.workerVmEnabled = false;
+                    this._updateOptimizerReport();
+                },
+            });
+            await this.workerClient.initProgram(this.program, {
+                computeLevel: this.computeLevel,
+                stepBudget: this.stepBudget,
+                tickMultiplier: this.turbo,
+                axolotlMode: this.axolotlMode,
+                dororongMode: this.dororongMode,
+                dutCompatibility: this.dutCompatibility,
+                dutStartupProbeOnly: this.dutStartupProbeOnly,
+                resourcesReady: this.vm.resourcesReady,
+            });
+        } catch (err) {
+            console.warn('[Dorongi] Could not start Worker VM, using main thread:', err);
+            this.workerClient = null;
+            this.workerVmEnabled = false;
+        }
+    }
+
+    _onWorkerFrameReady(msg) {
+        if (!msg) return;
+        this.workerFrameInFlight = false;
+        if (msg.commands && this.sink) {
+            replayCommandStream(msg.commands, this.sink);
+        }
+        if (msg.vmTexts) this.vm.texts = msg.vmTexts;
+        this.ticksRun += msg.ticksRan || 0;
+        this._recordContentUpdate();
+        this._commitCompletedPenTick();
+        this.renderStaticFrame();
+    }
+
+    getOptimizerReport() {
+        return {
+            ...this.activeOptimizers,
+            runtimeCounters: {
+                totalContentUpdates: this.totalContentUpdates,
+                ticksRun: this.ticksRun,
+                dororongBatchesRun: this._dororongBatchesRun || 0,
+                nativeContinuationsActive: Boolean(this.vm?.nativeContinuationsEnabled),
+                axolotlModeActive: Boolean(this.vm?.axolotlMode),
+                workerVmActive: Boolean(this.workerClient?.ready),
+            },
+        };
+    }
+
     setTurbo(multiplier) {
         this.turbo = Math.max(1, Math.min(16, Number(multiplier) || 1));
         if (this.vm) this.vm.tickMultiplier = this.turbo;
+        if (typeof this._updateOptimizerReport === 'function') this._updateOptimizerReport();
     }
 
     setDororongMode(enabled = false) {
         this.dororongMode = enabled === true;
+        if (typeof this._updateOptimizerReport === 'function') this._updateOptimizerReport();
     }
 
     setAxolotlMode(enabled = false) {
         this.axolotlMode = enabled === true;
         if (this.vm) this.vm.axolotlMode = this.axolotlMode;
+        if (typeof this._updateOptimizerReport === 'function') this._updateOptimizerReport();
+    }
+
+    setDutCompatibility(enabled = false, startupProbeOnly = false) {
+        this.dutCompatibility = enabled === true;
+        this.dutStartupProbeOnly = this.dutCompatibility && startupProbeOnly === true;
+        if (this.vm) {
+            this.vm.dutCompatibility = this.dutCompatibility;
+            this.vm.dutStartupProbeOnly = this.dutStartupProbeOnly;
+            this.vm.preserveLoopYield = this.preserveLoopYield;
+        }
+        this.workerClient?.post?.('SET_OPTIONS', {dutCompatibility:this.dutCompatibility, dutStartupProbeOnly:this.dutStartupProbeOnly});
+    }
+    setDutProfile(profile) {
+        this.dutProfile = normalizeDutProfile(profile);
+        if (this.vm) {
+            this.vm.dutProfile = this.dutProfile;
+        }
+    }
+
+    setWireframeMode(enabled = false) {
+        this.wireframeMode = Boolean(enabled);
+        if (this.vm) {
+            this.vm.wireframeMode = this.wireframeMode;
+        }
+    }
+
+    setSuperSampling(resolution) {
+        const res = Math.max(1, Math.min(8, Number(resolution) || 1));
+        if (this.dutProfile) {
+            this.dutProfile.superSamplingResolution = res;
+        }
     }
 
     setEnvironment({ boostMode = false, deviceType = 'desktop', touchSupported = false } = {}) {
@@ -654,7 +1373,15 @@ export class EniwanRuntime {
         this.stepBudget = profile.stepBudget;
         this.catchUpTicks = profile.catchUpTicks;
         this.frameWorkMs = profile.frameWorkMs;
-        this.activeOptimizers = stableOptimizerReport(profile);
+        if (typeof this._updateOptimizerReport === 'function') {
+            this._updateOptimizerReport();
+        } else {
+            this.activeOptimizers = stableOptimizerReport(profile, {
+                dororongMode: this.dororongMode,
+                axolotlMode: this.axolotlMode,
+                turbo: this.turbo,
+            });
+        }
 
         // Presentation remains uncapped at every profile. A higher compute
         // profile must not purchase throughput by deliberately lowering FPS.
@@ -688,29 +1415,29 @@ export class EniwanRuntime {
         return true;
     }
 
-    _updateAdaptiveQuality(metrics) {
+    _updateAdaptiveQuality(_metrics) {
         if (this.renderQualityMode !== 'auto') return;
-        // 논리 계산이 긴 작품은 해상도를 내려도 빨라지지 않는다. rAF가 낮으면서
-        // 논리는 가벼운 경우 또는 WebGL 제출 자체가 긴 경우만 표시 병목으로 본다.
-        const gpuBound = metrics.renderMs > 7
-            || (metrics.rafHz > 0 && metrics.rafHz < 48 && metrics.logicMs < 10);
-        const plenty = metrics.rafHz >= 57 && metrics.logicMs < 8 && metrics.renderMs < 3;
-        this._qualitySlowSamples = gpuBound ? this._qualitySlowSamples + 1 : 0;
-        this._qualityFastSamples = plenty ? this._qualityFastSamples + 1 : 0;
-        if (this._qualitySlowSamples >= 4) {
-            this._setRenderScale(this.renderScale > 0.76 ? 0.75 : 0.5);
-            this._qualitySlowSamples = 0;
-            this._qualityFastSamples = 0;
-        } else if (this._qualityFastSamples >= 20 && this.renderScale < 1) {
-            this._setRenderScale(this.renderScale < 0.74 ? 0.75 : 1);
-            this._qualitySlowSamples = 0;
-            this._qualityFastSamples = 0;
-        }
+        // 원본 이미지를 임의로 낮은 backing store에 다시 샘플링하지 않는다.
+        // 해상도 강등은 사용자가 품질 메뉴에서 명시했을 때만 적용한다.
+        if (this.renderScale < 1) this._setRenderScale(1);
+        this._qualitySlowSamples = 0;
+        this._qualityFastSamples = 0;
     }
 
     setMuted(muted) { this.sounds.setMuted(muted); }
 
     setVolume(percent) { this.sounds.setMasterVolume(percent); }
+
+    /** Variable monitor/sliders must update whichever VM is authoritative. */
+    setVariable(name, value, entity = undefined) {
+        const changed = this.vm?.setVariable(name, value, entity) || false;
+        if (this.workerClient?.ready) {
+            this.workerClient.setVariable(name, value, entity);
+        }
+        return changed || Boolean(this.workerClient?.ready);
+    }
+
+    unlockAudio() { this.sounds.unlock(); }
 
     setTessCompatibility(mode = 'auto') {
         this.tessCompatibilityMode = ['auto', 'on', 'off'].includes(mode) ? mode : 'auto';
@@ -721,19 +1448,36 @@ export class EniwanRuntime {
         this.vm.host[HOST_IS_TESSVM] = enabled ? 1 : 0;
     }
 
-    setDutCompatibility(enabled = false) {
-        this.dutCompatibility = enabled === true;
-        if (this.vm) this.vm.dutCompatibility = this.dutCompatibility;
+    setPreserveLoopYield(enabled = false) {
+        const next = Boolean(enabled);
+        if (this.preserveLoopYield === next) return;
+        this.preserveLoopYield = next;
+        if (this.vm) this.vm.preserveLoopYield = next;
+        this.workerClient?.post?.('SET_OPTIONS', { preserveLoopYield: next });
+        // Pause retains the current VM, threads, audio and completed pen frame.
+        if (this._rawProject && !this.running && !this._hasStarted) {
+            this.load(this._rawProject, this.filename).catch(() => {});
+        }
     }
 
     setKey(code, down) {
-        if (code >= 0 && code < this.nativeKeys.length) this.nativeKeys[code] = down ? 1 : 0;
+        if (code >= 0 && code < this.nativeKeys.length) {
+            this.nativeKeys[code] = down ? 1 : 0;
+            if (this.workerClient?.ready) {
+                this.pendingWorkerKeys.push({ code, down: Boolean(down) });
+            }
+        }
         if (this.vm) this.vm.setKey(code, down);
     }
 
     clearKeys() {
+        for (let code = 0; code < this.nativeKeys.length; code += 1) {
+            if (this.nativeKeys[code] && this.workerClient?.ready) {
+                this.pendingWorkerKeys.push({ code, down: false });
+            }
+        }
         this.nativeKeys.fill(0);
-        if (this.vm) this.vm.keys.fill(0);
+        if (this.vm) this.vm.clearKeys();
     }
 
     // ── 상대 마우스 입력 (1인칭 시점) ─────────────────────────────────────
@@ -796,11 +1540,11 @@ export class EniwanRuntime {
         }
     }
 
-    answer(text) {
+    answer(text, attachment = {}) {
         if (!this.vm) return 0;
-        const woken = this.vm.answer(text);
+        const woken = this.vm.answer(text, attachment);
         const next = this.vm.pendingQuestion();
-        if (next && this.hooks.onAsk) this.hooks.onAsk(next);
+        if (this.vm.questions.length && this.hooks.onAsk) this.hooks.onAsk(next);
         return woken;
     }
 
@@ -955,7 +1699,15 @@ export class EniwanRuntime {
         const p = this.pointerToStage(clientX, clientY);
         this.input.mouseX = p.x;
         this.input.mouseY = p.y;
+        const wasObjDragging = Boolean(this.objPreview?.dragging);
         this.objPreview?.setPointer(p.x, p.y, this.input.mouseDown);
+        if (!wasObjDragging && this.objPreview?.dragging) {
+            // The gesture crossed the drag threshold. A queued down edge is
+            // no longer a project click; replaying it after GPU dragging ends
+            // starts the project's expensive pen renderer and leaves an
+            // outline/X-ray frame over the retained mesh.
+            this._cancelObjDragPointerEdges();
+        }
         // rAF까지 기다리면 클릭 hat처럼 이벤트에서 바로 깨어난 스레드가 이전 좌표
         // (첫 입력이면 0,0)를 읽는다. VM이 있을 때는 host 슬롯도 즉시 맞춘다.
         this.vm?.setHost({ mouseX: p.x, mouseY: p.y });
@@ -968,12 +1720,20 @@ export class EniwanRuntime {
         if (!Array.isArray(this.pointerEdgeQueue)) this.pointerEdgeQueue = [];
         if (typeof this.pointerDeliveredDown !== 'boolean') this.pointerDeliveredDown = false;
         if (this.input.mouseDown === value) return;
+        const wasObjDragging = Boolean(this.objPreview?.dragging);
         this.input.mouseDown = value;
         this.objPreview?.setPointer(this.input.mouseX, this.input.mouseY, value);
+        if (!value && wasObjDragging) {
+            this._cancelObjDragPointerEdges();
+            return;
+        }
         const tail = this.pointerEdgeQueue.length
             ? this.pointerEdgeQueue[this.pointerEdgeQueue.length - 1]
             : this.pointerDeliveredDown;
-        if (tail !== value) this.pointerEdgeQueue.push(value);
+        if (tail !== value) {
+            if (!this.pointerEdgeQueue.length) this.pointerEdgeSince = performance.now();
+            this.pointerEdgeQueue.push(value);
+        }
         // A quick down/up between two rAF callbacks must still be presented as
         // two logical frames.  Keep these compatibility fields for diagnostics.
         this.pendingMousePress = this.pointerEdgeQueue.includes(true);
@@ -985,6 +1745,16 @@ export class EniwanRuntime {
         });
     }
 
+    _cancelObjDragPointerEdges() {
+        if (!Array.isArray(this.pointerEdgeQueue)) this.pointerEdgeQueue = [];
+        this.pointerEdgeQueue.length = 0;
+        this.pointerDeliveredDown = false;
+        this.pointerEdgeSince = 0;
+        this.pendingMousePress = false;
+        this.pendingMouseRelease = false;
+        this.vm?.setHost({ mouseDown: false });
+    }
+
     /** 현재 프레임에 VM이 볼 버튼 상태. */
     _pointerDownForTick() {
         return this.pointerEdgeQueue?.length
@@ -992,18 +1762,27 @@ export class EniwanRuntime {
             : this.input.mouseDown;
     }
 
-    /** VM 틱이 실제로 돌았을 때만 보존한 짧은 클릭을 소비한다. */
+    /** Polling projects consume an edge only after actually reading it. */
     _finishPointerTick(ticks, mouseDownReads = 0) {
-        if (!(ticks > 0) && !(mouseDownReads > 0)) return;
         if (!Array.isArray(this.pointerEdgeQueue)) this.pointerEdgeQueue = [];
-        // A budget-sliced logical tick may already have read is_clicked even
-        // though it has not reached its final yield yet. Consume the presented
-        // edge at that read point so release can reach the next reporter read.
+        if (!this.pointerEdgeQueue.length && !(ticks > 0) && !(mouseDownReads > 0)) return;
         const observed = mouseDownReads > 0 ? 1 : 0;
-        const consumed = Math.min(Math.max(Math.floor(ticks), observed), this.pointerEdgeQueue.length);
+        const now = this.pointerEdgeQueue.length ? performance.now() : 0;
+        // Sleep-only ticks do not prove a click was seen. Non-polling projects
+        // retain one-tick delivery. Abandoned edges expire instead of sticking
+        // through a later scene; no extra VM work is run in the pointer handler.
+        const expired = this.pointerEdgeQueue.length && now - (this.pointerEdgeSince ?? now) >= 1000;
+        const consumed = this.vm?.pollsMouseDown
+            ? (observed ? Math.min(1, this.pointerEdgeQueue.length) : 0)
+            : Math.min(Math.max(Math.floor(ticks), observed), this.pointerEdgeQueue.length);
         for (let index = 0; index < consumed; index += 1) {
             this.pointerDeliveredDown = this.pointerEdgeQueue.shift();
         }
+        if (expired && !observed) {
+            this.pointerEdgeQueue.length = 0;
+            this.pointerDeliveredDown = Boolean(this.input.mouseDown);
+        }
+        if (consumed || expired) this.pointerEdgeSince = now;
         this.pendingMousePress = this.pointerEdgeQueue.includes(true);
         this.pendingMouseRelease = this.pointerEdgeQueue.includes(false);
         this.vm?.setHost({
@@ -1023,11 +1802,19 @@ export class EniwanRuntime {
      * short, event-driven pulse keeps drag/click scripts moving without keeping
      * an inactive project alive forever in the background.
      */
-    requestInputFrame(durationMs = 360) {
+    requestInputFrame(durationMs = 360, reason = 'discrete') {
         if (!this.running) return;
+        // Continuous coordinates/deltas are already delivered synchronously and
+        // consumed by the regular rAF/Worker loop. Extending a 360ms VM pulse on
+        // every pointermove adds unrelated compute even to mouse-free projects.
+        // Keep the existing immediate cheap GPU preview path for OBJ dragging.
+        if (reason === 'pointermove' && !this.objPreview?.dragging) return;
         const now = performance.now();
         this.interactionUntil = Math.max(this.interactionUntil, now + durationMs);
-        if (!this._inFrame && now - this.lastInteractiveAt >= 8) {
+        // Only the cheap GPU preview runs inside a pointer handler. Executing
+        // the full VM here delays the next pointer events with obsolete input.
+        // The queued pulse coalesces them and reads the newest host position.
+        if (this.objPreview?.dragging && !this._inFrame && now - this.lastInteractiveAt >= 8) {
             this.lastInteractiveAt = now;
             this._runFrame(now, true);
         }
@@ -1038,11 +1825,25 @@ export class EniwanRuntime {
             const t = performance.now();
             if (!this._inFrame && t - this.lastInteractiveAt >= 12) {
                 this.lastInteractiveAt = t;
-                this._runFrame(t, true);
+                this._runFrame(t, true, 4);
+                this._schedulePenScanTask();
             }
             this.interactionTimer = setTimeout(pulse, 16);
         };
         this.interactionTimer = setTimeout(pulse, 0);
+    }
+
+    _hasCompletedMeaningfulPenInScene(sceneIndex = 0) {
+        if (!this.vm?.objects?.length) return false;
+        for (let i = 0; i < this.vm.objects.length; i += 1) {
+            const obj = this.vm.objects[i];
+            const objSceneIndex = obj?.sceneIndex ?? 0;
+            if (objSceneIndex === sceneIndex) {
+                const layer = this.penLayers.get(i);
+                if (layer?.hasCompletedMeaningfulPen) return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1063,19 +1864,28 @@ export class EniwanRuntime {
         this.input.mouseY = stageY;
         this.input.mouseDown = true;
         this.vm.setHost({ mouseX: stageX, mouseY: stageY, mouseDown: true });
-        const objectIndex = pickObjectAt(this.vm, stageX, stageY);
+        const hasSceneCompletedPen = this._hasCompletedMeaningfulPenInScene(this.vm?.sceneIndex ?? 0);
+        const entityIndex = pickEntityAt(this.vm, stageX, stageY, hasSceneCompletedPen);
+        const objectIndex = entityIndex >= 0 ? this.vm.entObject[entityIndex] : -1;
+        this.lastClickedEntity = entityIndex;
         this.lastClickedObject = objectIndex;
+        this.vm.clickedEntity = entityIndex;
         this.vm.clickedObject = objectIndex;
         if (objectIndex < 0) return 0;
-        return this.vm.wake('when_object_click', objectIndex);
+        return this.vm.wake('when_object_click', objectIndex, -1, entityIndex);
     }
 
     releaseObjectClick() {
         const objectIndex = this.lastClickedObject;
+        const entityIndex = this.lastClickedEntity;
         this.lastClickedObject = -1;
-        if (this.vm) this.vm.clickedObject = -1;
+        this.lastClickedEntity = -1;
+        if (this.vm) {
+            this.vm.clickedEntity = -1;
+            this.vm.clickedObject = -1;
+        }
         return objectIndex >= 0 && this.vm
-            ? this.vm.wake('when_object_click_canceled', objectIndex) : 0;
+            ? this.vm.wake('when_object_click_canceled', objectIndex, -1, entityIndex) : 0;
     }
 
     _clearCanvas() {
@@ -1102,7 +1912,11 @@ export class EniwanRuntime {
         this._clearCanvas();
         // 화면만 지우고 펜 버퍼를 남기면 다음 프레임 합성에서 그대로 되돌아온다.
         // "지우기"라는 이름이 거짓이 되지 않게 둘 다 지운다.
-        this._clearAllPen();
+        this._clearAllPen(false);
+        for (const layer of this.penLayers.values()) {
+            layer.hasMeaningfulContent = false;
+            layer.hasCompletedMeaningfulPen = false;
+        }
     }
 
     /**
@@ -1141,6 +1955,31 @@ export class EniwanRuntime {
         return 0;
     }
 
+    _penOwner() {
+        const vm = this.vm;
+        const entity = vm?.curEntity ?? -1;
+        if (entity >= 0 && entity < (vm?.entityCapacity ?? 0)) {
+            if (vm.entIsClone?.[entity]) return `clone_${entity}`;
+            return vm.entObject[entity];
+        }
+        return 0;
+    }
+
+    _shouldCoalesceClonePenClear() {
+        const vm = this.vm;
+        const entity = vm?.curEntity ?? -1;
+        if (entity < 0 || entity >= (vm?.entityCapacity ?? 0)) return false;
+        if (!vm.entIsClone?.[entity]) {
+            this._clonePenClearTicks?.delete(entity);
+            return false;
+        }
+        if (!this._clonePenClearTicks) this._clonePenClearTicks = new Map();
+        const tick = vm.stats?.ticks ?? -1;
+        if (this._clonePenClearTicks.get(entity) === tick) return true;
+        this._clonePenClearTicks.set(entity, tick);
+        return false;
+    }
+
     _penLayer(objectIndex, create = false) {
         let layer = this.penLayers.get(objectIndex);
         if (!layer && create) {
@@ -1153,25 +1992,65 @@ export class EniwanRuntime {
         return layer;
     }
 
+    _releasePenOwner(owner) {
+        const layer = this.penLayers.get(owner);
+        if (this._penBound && this._activePenObject === owner) {
+            // Never flush the deleted entity's queued geometry into a later
+            // clone that happens to reuse its slot.
+            this.sinkBase?.clear?.();
+            this.batcher.discard();
+            layer?.unbind();
+            this._penBound = false;
+            this._activePenObject = null;
+            this._applyViewport();
+        }
+        layer?.dispose?.();
+        this.penLayers.delete(owner);
+    }
+
+    _releaseClonePen(entity) {
+        this._releasePenOwner(`clone_${entity}`);
+        this._clonePenClearTicks?.delete(entity);
+        this.openFills?.delete?.(entity);
+    }
+
+    _releaseScenePens(scene) {
+        for (const owner of this.penLayers.keys()) {
+            const entity = typeof owner === 'string' && owner.startsWith('clone_') ? Number(owner.slice(6)) : -1;
+            const object = entity >= 0 ? this.vm?.entObject?.[entity] : owner;
+            if (this.vm?.objectScene?.[object] === scene) this._releasePenOwner(owner);
+        }
+    }
+
     /** 현재 VM 명령의 소유 오브젝트 버퍼로 배처를 옮긴다. */
     _selectPenLayer() {
-        const objectIndex = this._penObject();
-        if (this._penBound && this._activePenObject === objectIndex) return;
+        const owner = this._penOwner();
+        if (this._penBound && this._activePenObject === owner) return;
         if (this._penBound) {
-            this.batcher.end();
-            this._penLayer(this._activePenObject)?.unbind();
+            this._finishPenLayer();
         }
-        const layer = this._penLayer(objectIndex, true);
+        const layer = this._penLayer(owner, true);
         layer.bind();
         this.batcher.begin();
-        this._activePenObject = objectIndex;
+        this._activePenObject = owner;
         this._penBound = true;
+        this._layerStartDrawCalls = this.batcher.stats.drawCalls;
+        this._layerStartVertices = this.batcher.stats.vertices;
     }
 
     _finishPenLayer() {
         if (!this._penBound) return;
+        this.sinkBase?.flush?.();
         this.batcher.end();
-        this._penLayer(this._activePenObject)?.unbind();
+        const layer = this._penLayer(this._activePenObject);
+        if (layer) {
+            const addedVertices = (this.batcher.stats.vertices || 0) - (this._layerStartVertices || 0);
+            const addedDrawCalls = (this.batcher.stats.drawCalls || 0) - (this._layerStartDrawCalls || 0);
+            if (addedVertices > 0 || addedDrawCalls > 0) {
+                layer.hasMeaningfulContent = true;
+            }
+            layer.unbind();
+        }
         this._penBound = false;
         this._activePenObject = null;
     }
@@ -1189,9 +2068,21 @@ export class EniwanRuntime {
         this._applyViewport();
     }
 
+    _refinementPresentation(action) {
+        this._finishPenLayer();
+        const layer = this._penLayer(this._penOwner(), true);
+        // Preserve the previous complete image underneath newly committed
+        // pixels. Presentation follows normal tick/frame boundaries in every
+        // mode, without waiting for the entire quality pass or delaying math.
+        layer.refinementUnderlay = action === 'begin' && layer.erasedThisTick
+            ? layer.completedTex : null;
+        if (action === 'end') layer.commitCompleted();
+        this._applyViewport();
+    }
+
     /** 모든 오브젝트의 펜만 지운다. 루프 중이면 같은 소유자 버퍼에서 계속한다. */
     _clearCurrentPen() {
-        const objectIndex = this._penObject();
+        const owner = this._penOwner();
         const wasBound = this._penBound;
         const active = this._activePenObject;
         if (wasBound) {
@@ -1199,7 +2090,8 @@ export class EniwanRuntime {
             this._penLayer(active)?.unbind();
             this._penBound = false;
         }
-        this._penLayer(objectIndex, true).clear(!this._dororongBatchActive);
+        this._penLayer(owner, true).clear(true);
+        this.objPreview?.notifyPenCleared();
         this._activePenObject = null;
         if (wasBound) {
             const layer = this._penLayer(active, true);
@@ -1210,7 +2102,8 @@ export class EniwanRuntime {
         } else this._applyViewport();
     }
 
-    _clearAllPen() {
+    _clearAllPen(preserveCompleted = true) {
+        if (!preserveCompleted) this._pendingPenPresentation = false;
         const resume = this._penBound ? this._activePenObject : null;
         if (this._penBound) {
             // 아직 GPU에 올라가지 않은 도형도 `모두 지우기` 대상이다.
@@ -1218,7 +2111,8 @@ export class EniwanRuntime {
             this._penLayer(this._activePenObject)?.unbind();
             this._penBound = false;
         }
-        for (const layer of this.penLayers.values()) layer.clear(!this._dororongBatchActive);
+        for (const layer of this.penLayers.values()) layer.clear(preserveCompleted);
+        this.objPreview?.notifyPenCleared();
         this._activePenObject = null;
         if (resume !== null) {
             const layer = this._penLayer(resume, true);
@@ -1229,17 +2123,73 @@ export class EniwanRuntime {
         } else this._applyViewport();
     }
 
+    _recordContentUpdate() {
+        this.contentUpdates += 1;
+        this.totalContentUpdates = (this.totalContentUpdates || 0) + 1;
+    }
+
+    _presentPendingPenFrame(now) {
+        if (!this._pendingPenPresentation || this.vm?.tickInProgress) return;
+        this._pendingPenPresentation = false;
+        this.renderStaticFrame();
+        this.lastDrawAt = now;
+        this.framesDrawn += 1;
+        this._recordContentUpdate();
+        this.hooks.onPaint?.();
+    }
+
+    _overlayPenTexture(objectIndex) {
+        const preview = this.objPreview;
+        if (!preview || preview.modelPenDirty) return null;
+        const layer = this._penLayer(objectIndex);
+        return layer?.presentationLayers || layer?.tex || null;
+    }
+
+    _penPresentationTexture(owner) {
+        const cloneOwner = typeof owner === 'string' && owner.startsWith('clone_');
+        const entity = cloneOwner ? Number(owner.slice(6)) : owner;
+        if (cloneOwner && !this.vm?.entIsClone?.[entity]) return null;
+        const layer = this._penLayer(owner);
+        const base = layer?.presentationLayers || layer?.tex;
+        const open = this.openFills?.get(entity);
+        return open ? [...(Array.isArray(base) ? base : base ? [base] : []), open] : base;
+    }
+
     /** 무대 비율(16:9)을 지키는 가운데 정렬 뷰포트. */
     _applyViewport() {
         const vp = this.viewport;
         if (vp) this.gl.viewport(vp.x, vp.y, vp.w, vp.h);
     }
 
+    /** Observe dimensions, not position: scroll-dependent pointer rects stay live. */
+    _watchCanvasSize() {
+        this._canvasResizeObserver?.disconnect();
+        this._canvasResizeObserver = null;
+        this._canvasCssSize = null;
+        this._canvasCssSizeDirty = true;
+        if (typeof ResizeObserver !== 'function') return;
+        this._canvasResizeObserver = new ResizeObserver(() => {
+            this._canvasCssSizeDirty = true;
+        });
+        try {
+            this._canvasResizeObserver.observe(this.canvas, { box: 'border-box' });
+        } catch {
+            this._canvasResizeObserver.observe(this.canvas);
+        }
+    }
+
     /** 표시 크기와 백킹스토어(devicePixelRatio)를 맞춘다. */
     _resizeBackingStore() {
         const dpr = Math.min(window.devicePixelRatio || 1, 2) * this.renderScale;
-        const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr));
-        const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
+        // clientWidth/clientHeight can force the host page to finish layout.
+        // Do not request that on every display and 4ms compute continuation.
+        // Keep polling as the correctness fallback when ResizeObserver is absent.
+        if (!this._canvasResizeObserver || this._canvasCssSizeDirty || !this._canvasCssSize) {
+            this._canvasCssSize = { width: this.canvas.clientWidth, height: this.canvas.clientHeight };
+            this._canvasCssSizeDirty = false;
+        }
+        const w = Math.max(1, Math.round(this._canvasCssSize.width * dpr));
+        const h = Math.max(1, Math.round(this._canvasCssSize.height * dpr));
         const changed = this.canvas.width !== w || this.canvas.height !== h;
         if (changed) {
             this.canvas.width = w;
@@ -1282,23 +2232,24 @@ export class EniwanRuntime {
      */
     renderStaticFrame() {
         this._resizeBackingStore();
+        this.openFills?.sync(this.vm, this._penSize().w, this._penSize().h);
         this._clearCanvas();
         // A completed static frame belongs to the Entry pen composition. The
         // cached GPU mesh is only a temporary replacement while presentation
         // is unfinished or the user is actively dragging it. Drawing both
         // layers produces a face mesh with the old vertex pass overlaid.
-        if (this.objPreview?.needsPreview(this.vm) || this.vm?.tickInProgress) {
-            if (this._paintObjPreview(true)) return;
-        }
+        const previewPainted = Boolean(this.objPreview?.needsPreview(this.vm) || this.vm?.tickInProgress)
+            && this._paintObjPreview(true);
         if (this.spritePass && this.vm) {
             this._applyViewport();
             const order = this.vm.drawOrder();
             this.spritePass.begin();
             drawLayeredScene(this.spritePass, this.vm, this.textures,
-                (objectIndex) => {
-                    const layer = this._penLayer(objectIndex);
-                    return layer?.presentationTex || layer?.tex;
-                }, order);
+                previewPainted
+                    ? (objectIndex) => this._overlayPenTexture(objectIndex)
+                    : (objectIndex) => {
+                        return this._penPresentationTexture(objectIndex);
+                    }, order, { hasSceneCompletedPen: this._hasCompletedMeaningfulPenInScene(this.vm?.sceneIndex ?? 0) });
             this.spritePass.end();
         }
     }
@@ -1306,27 +2257,100 @@ export class EniwanRuntime {
     _loop = (now) => {
         if (!this.running) return;
         this.rafId = requestAnimationFrame(this._loop);
+        const delta = now - this._lastRafTimestamp;
+        if (delta >= 4 && delta <= this._rafIntervalMs * 1.5) {
+            this._rafIntervalMs = Math.min(1000 / 60, this._rafIntervalMs * .9 + delta * .1);
+            this._slowerRafSamples = 0;
+        } else if (delta > this._rafIntervalMs * 1.5 && delta <= 1000 / 60 + 1) {
+            // A monitor/refresh-mode change must not leave a stale 120Hz budget.
+            this._slowerRafSamples = (this._slowerRafSamples || 0) + 1;
+            if (this._slowerRafSamples >= 4) this._rafIntervalMs = Math.min(1000 / 60, delta);
+        } else this._slowerRafSamples = 0;
+        this._lastRafTimestamp = now;
         this.rafCalls += 1;
+        const before = performance.now();
         this._runFrame(now, false);
+        const overhead = Math.max(0, performance.now() - before - (this.metrics.logicMs || 0));
+        this._presentationReserveMs = Math.max(2, Math.min(4, Math.max(overhead + 1, this._presentationReserveMs * .95)));
+        this._schedulePenScanTask();
     };
 
-    _runFrame = (now, interactive = false) => {
-        if (!this.running || this._inFrame) return;
+    _samplingPacingActive() {
+        return this._hasSamplingQuota && !this.preserveLoopYield && (this.dororongMode || this.axolotlMode);
+    }
+
+    _continuationWorkBudget() {
+        return this._samplingPacingActive()
+            ? continuationWorkBudget(this._lastRafTimestamp, this._rafIntervalMs, performance.now(), this._presentationReserveMs)
+            : 4;
+    }
+
+    _samplingLogicBudget(frameStart = performance.now()) {
+        if (!this._samplingPacingActive()) return this.frameWorkMs;
+        // The rAF timestamp predates callbacks and can be stale while native
+        // scrollbars/other page scripts run. Charge only our own frame work;
+        // otherwise an externally delayed callback receives almost no compute.
+        const spent = Math.max(0, performance.now() - frameStart);
+        return Math.min(this.frameWorkMs, Math.max(1, this._rafIntervalMs - spent - this._presentationReserveMs));
+    }
+
+    // Task boundaries let DOM input dispatch without waiting for the next rAF.
+    // Continue an unfinished logical tick as well as compiler-audited scans.
+    // A sleeping/yielded animation has no unfinished tick and stays on rAF.
+    _schedulePenScanTask() {
+        const vm = this.vm;
+        const continued = vm?.tickInProgress === true;
+        const scanPending = vm?.penScanBatchPending && vm.penScanBatchEnabled;
+        if (!this.running || this._penScanTaskPending || (!continued && !scanPending)
+            || !(this.dororongMode || this.axolotlMode)
+            || this.workerClient?.ready || this.renderHz > 0
+            || (!continued && vm.penScanLastUnitMs > 8)
+            || (typeof document !== 'undefined' && document.hidden)
+            || typeof MessageChannel === 'undefined') return;
+        if (this._continuationWorkBudget() <= 0) return;
+        if (!this._penScanChannel) {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => {
+                this._penScanTaskPending = false;
+                if (!this.running || !(this.vm?.penScanBatchPending || this.vm?.tickInProgress)
+                    || !(this.dororongMode || this.axolotlMode)) return;
+                // A queued task may arrive late. Recheck at dispatch.
+                const work = this._continuationWorkBudget();
+                if (work <= 0) return;
+                this._runFrame(performance.now(), false, work);
+                this._schedulePenScanTask();
+            };
+            this._penScanChannel = channel;
+        }
+        this._penScanTaskPending = true;
+        this._penScanChannel.port2.postMessage(0);
+    }
+
+    _beginFrame(now, interactive = false, taskWorkMs = 0) {
+        if (!this.running || this._inFrame) return false;
 
         // ── 렌더 상한(FPS 리미터) ──────────────────────────────────────
         // 모니터가 144Hz여도 60으로 묶을 수 있다. 상한에 걸린 프레임은 로직도
         // 돌리지 않는다 — `advance`가 시간 기반이라 다음 프레임에 밀린 만큼 따라잡는다.
-        if (!interactive && this.renderHz > 0) {
+        if (!interactive && taskWorkMs === 0 && this.renderHz > 0) {
             const minGap = 1000 / this.renderHz - 0.5;   // rAF 흔들림 여유 0.5ms
-            if (now - this.lastRenderAt < minGap) return;
+            if (now - this.lastRenderAt < minGap) return false;
         }
-        this.lastRenderAt = now;
+        // Continuations only compute; they do not submit a visible frame.
+        // Counting them here would suppress the next real display callback.
+        if (taskWorkMs === 0) this.lastRenderAt = now;
         this._inFrame = true;
+        return true;
+    }
+
+    _runFrame = (now, interactive = false, taskWorkMs = 0) => {
+        if (!this._beginFrame(now, interactive, taskWorkMs)) return;
 
         const frameStart = performance.now();
-        if (this._resizeBackingStore()) this._clearCanvas();
+        if ((taskWorkMs === 0 || !this.viewport) && this._resizeBackingStore()) this._clearCanvas();
 
         try {
+            if (taskWorkMs === 0) this._presentPendingPenFrame(now);
             if (this.nativeGame) {
                 const logicStart = performance.now();
                 const k = this.nativeKeys, mx = this.input.mouseX / (STAGE_WIDTH / 2), my = this.input.mouseY / (STAGE_HEIGHT / 2);
@@ -1347,7 +2371,7 @@ export class EniwanRuntime {
                 this.vm.texts = this.nativeRenderer.hud(this.nativeGame);
                 this.frameVertices = rs.vertices; this.frameTriangles = rs.triangles; this.frameDrawCalls = rs.drawCalls;
                 this.ticksRun += ticks; this.framesDrawn += 1;
-                if (ticks > 0) this.contentUpdates += 1;
+                if (ticks > 0) this._recordContentUpdate();
                 this._sample(frameStart, logicEnd - logicStart, performance.now() - logicEnd, now);
                 if (this.hooks.onPaint) this.hooks.onPaint();
                 if (interactive && this.hooks.onInputFrame) this.hooks.onInputFrame();
@@ -1360,8 +2384,8 @@ export class EniwanRuntime {
             // milliseconds and hide the speed-up. Keep the VM state intact,
             // present the preview at display cadence, then let the pending
             // mouse press run once at the final coordinate after release.
-            // The GPU mesh replaces only presentation. Input and scheduler
-            // state below must continue to advance during a real drag.
+            // The GPU mesh replaces only presentation. Host input is queued
+            // below; the expensive VM tick resumes after the drag is released.
             this.vm.setHost({
                 mouseX: this.input.mouseX,
                 mouseY: this.input.mouseY,
@@ -1387,6 +2411,70 @@ export class EniwanRuntime {
             this.input.wheel = 0;
             this.input.wheelX = 0;
 
+            // The retained OBJ mesh already contains the complete static geometry.
+            // Advancing the original Entry face-sort/parser while the pointer is
+            // dragging only recomputes the same 11k faces and can block a single
+            // input event for hundreds of milliseconds. Keep the queued down/up
+            // edges and final coordinates intact, but spend drag frames solely on
+            // presenting the VBO. The authoritative VM resumes after release and
+            // rebuilds one clean pen frame before the preview is handed back.
+            if (this.objPreview?.dragging) {
+                const renderStart = performance.now();
+                const previewPainted = this._paintObjPreview(true);
+                if (previewPainted) {
+                    if (this.spritePass && this.vm) {
+                        this._applyViewport();
+                        const order = this.vm.drawOrder();
+                        this.spritePass.begin();
+                        drawLayeredScene(this.spritePass, this.vm, this.textures,
+                            (objectIndex) => this._overlayPenTexture(objectIndex),
+                            order, { hasSceneCompletedPen: this._hasCompletedMeaningfulPenInScene(this.vm?.sceneIndex ?? 0) });
+                        this.spritePass.end();
+                    }
+                    this.lastDrawAt = now;
+                    this.framesDrawn += 1;
+                    this._recordContentUpdate();
+                }
+                this._sample(frameStart, 0,
+                    previewPainted ? performance.now() - renderStart : 0, now);
+                if (this.hooks.onPaint) this.hooks.onPaint();
+                if (interactive && this.hooks.onInputFrame) this.hooks.onInputFrame();
+                return;
+            }
+
+            if (this.workerClient && this.workerClient.ready) {
+                this.workerClient.sendInput({
+                    mouseX: this.input.mouseX,
+                    mouseY: this.input.mouseY,
+                    mouseDown: this._pointerDownForTick(),
+                    pointerLocked: this.input.locked,
+                }, {
+                    deltaX: this.input.deltaX,
+                    deltaY: this.input.deltaY,
+                    wheel: this.input.wheel,
+                    wheelX: this.input.wheelX,
+                }, this.pendingWorkerKeys.splice(0));
+                this.input.deltaX = 0;
+                this.input.deltaY = 0;
+                this.input.wheel = 0;
+                this.input.wheelX = 0;
+
+                if (!this.workerFrameInFlight) {
+                    this.workerFrameInFlight = true;
+                    this.workerClient.advance(now, {
+                        catchUpTicks: this.catchUpTicks,
+                        frameWorkMs: this.frameWorkMs,
+                        stopAfterComplete: true,
+                        runAhead: this.axolotlMode,
+                    });
+                }
+                this.renderStaticFrame();
+                this._sample(frameStart, 0, 0, now);
+                if (this.hooks.onPaint) this.hooks.onPaint();
+                if (interactive && this.hooks.onInputFrame) this.hooks.onInputFrame();
+                return;
+            }
+
             // 펜 명령이 처음 나올 때 그 명령 소유 오브젝트의 버퍼를 연다.
             // 통계는 누적값이라 프레임 전후 차이를 봐야 "이 프레임의 버텍스 수"가 된다.
             const b0 = this.batcher.stats;
@@ -1396,40 +2484,45 @@ export class EniwanRuntime {
         this._activePenObject = null;
         this._penBound = false;
         const logicStart = performance.now();
-            if ((this.dororongMode || this.axolotlMode)
-                && !this.vm.nativeContinuationsEnabled
-                && !this.vm.tickInProgress
-                && this.vm.stats.ticks > 30
-                && this.vm.stats.ticks !== this._lastContinuationTick) {
-                this._lastContinuationTick = this.vm.stats.ticks;
-                this._nativeSlowTickSamples = this.vm.stats.lastTickMs >= 20
-                    ? this._nativeSlowTickSamples + 1 : 0;
-                if (this._nativeSlowTickSamples >= 3) {
-                    this.vm.nativeContinuationsEnabled = true;
-                }
-            }
-            // 티어 3은 한 틱 자체가 프레임 예산보다 길 수 있다. 밀린 틱을 한 rAF에서
+        if (!this.vm.nativeContinuationsEnabled && !this.vm.tickInProgress
+            && this.vm.stats.ticks >= this._nativeContinuationObserveTick
+            && this.vm.stats.ticks !== this._lastContinuationTick) {
+            this._lastContinuationTick = this.vm.stats.ticks;
+            const decision = nativeContinuationDecision(
+                this.vm.stats.lastTickMs, this.frameWorkMs, this._nativeSlowTickSamples,
+            );
+            this._nativeSlowTickSamples = decision.samples;
+            if (decision.enable) this.vm.nativeContinuationsEnabled = true;
+        }
+        // 티어 3은 한 틱 자체가 프레임 예산보다 길 수 있다. 밀린 틱을 한 rAF에서
             // 연달아 처리하면 합성 기회가 계속 밀려 계산 중인 빈 화면처럼 보인다.
             // A catch-up batch cannot change mouseDown halfway through. Keep
             // press/release edges on separate logical frames.
             const hasPointerEdge = this.pointerEdgeQueue.length > 0;
-            const dororongBatch = (this.dororongMode || this.axolotlMode) && !hasPointerEdge;
+            const dororongBatch = (this.dororongMode || this.axolotlMode || (this.computeLevel >= 2)) && !hasPointerEdge;
             const catchUpTicks = hasPointerEdge ? 1 : this.catchUpTicks;
             const mouseDownReadsBefore = this.vm.hostReadCounts[HOST_MOUSE_DOWN];
+            this.vm.penScanBatchEnabled = this.program?.optimizations?.some((o) => o.type === 'bounded_pen_scan')
+                && !this.workerClient?.ready && !hasPointerEdge
+                && (this.dororongMode || this.axolotlMode);
             const advance = () => this.vm.advance(
                 now,
                 catchUpTicks,
-                this.frameWorkMs,
-                !dororongBatch,
+                taskWorkMs > 0 ? Math.min(taskWorkMs, this.frameWorkMs)
+                    : (this.vm.penScanBatchPending && this.vm.penScanBatchEnabled
+                        ? Math.min(8, this._samplingLogicBudget(frameStart)) : this._samplingLogicBudget(frameStart)),
+                taskWorkMs > 0 || !dororongBatch,
                 // The outer frame flushes the final visible tick once. Flushing
                 // every completed inner tick submits work that can never be
                 // presented and made CPU-bound pen projects slower in Dororong
                 // mode than in normal mode.
                 null,
-                this.axolotlMode && !hasPointerEdge,
+                (this.axolotlMode || this.dororongMode)
+                    && (!this.preserveLoopYield || this.vm.penScanBatchPending) && !hasPointerEdge,
             );
             let ticks;
             this._dororongBatchActive = dororongBatch;
+            if (dororongBatch) this._dororongBatchesRun = (this._dororongBatchesRun || 0) + 1;
             try {
                 ticks = this.objPreview
                     ? this.objPreview.withPresentationSuppressed(this.vm, advance)
@@ -1454,22 +2547,23 @@ export class EniwanRuntime {
             this.ticksRun += ticks;
             const previewPainted = this._paintObjPreview(true);
             if (previewPainted) {
+                if (this.spritePass && this.vm) {
+                    this._applyViewport();
+                    const order = this.vm.drawOrder();
+                    this.spritePass.begin();
+                    drawLayeredScene(this.spritePass, this.vm, this.textures,
+                        (objectIndex) => this._overlayPenTexture(objectIndex),
+                        order, { hasSceneCompletedPen: this._hasCompletedMeaningfulPenInScene(this.vm?.sceneIndex ?? 0) });
+                    this.spritePass.end();
+                }
                 this.lastDrawAt = now;
                 this.framesDrawn += 1;
-                this.contentUpdates += 1;
-            } else if (this.spritePass && this.vm) {
-                this._clearCanvas();
-                const order = this.vm.drawOrder();
-                this.spritePass.begin();
-                drawLayeredScene(this.spritePass, this.vm, this.textures,
-                    (objectIndex) => {
-                        const layer = this._penLayer(objectIndex);
-                        return layer?.presentationTex || layer?.tex;
-                    }, order);
-                this.spritePass.end();
-                this.lastDrawAt = now;
-                this.framesDrawn += 1;
+                this._recordContentUpdate();
             }
+            // No OBJ preview: retain the last fully presented canvas. Drawing
+            // live entities here mixes already-updated and not-yet-updated rows
+            // from one incomplete logical tick during drags and fades.
+
             this._sample(frameStart, logicEnd - logicStart,
                 previewPainted ? performance.now() - logicEnd : 0, now);
             if (this.hooks.onPaint) this.hooks.onPaint();
@@ -1477,6 +2571,18 @@ export class EniwanRuntime {
         }
 
         for (const layer of this.penLayers.values()) layer.commitCompleted?.();
+
+            // Continuations compute between display callbacks. Publishing on
+            // every 4ms task forces the GPU to sample a texture it is still
+            // updating and cannot create extra monitor frames. Present the
+            // latest completed tick at the next display callback, before
+            // starting another potentially long tick.
+            if (taskWorkMs > 0) {
+                this._pendingPenPresentation = true;
+                this.ticksRun += ticks;
+                this._sample(frameStart, logicEnd - logicStart, 0, now);
+                return;
+            }
 
         // 저연산 모드 렌더 조율 (예: 1단계 ~8fps, 2단계 ~13fps 페이싱):
         // 로직 틱은 정상적으로 돌리되, 사용자 입력 인터랙션 중이 아니고 minDrawGapMs가
@@ -1493,6 +2599,7 @@ export class EniwanRuntime {
 
             // 2) 화면: 지우고 **3D 미리보기/펜 → 모양** 순으로 합성한다. 모양은 매 프레임
             //    처음부터 다시 그리므로 이 지우기가 없으면 잔상이 남는다.
+            this.openFills?.sync(this.vm, this._penSize().w, this._penSize().h);
             this._clearCanvas();
             const previewPainted = Boolean(this.objPreview?.needsPreview(this.vm))
                 && this._paintObjPreview(true);
@@ -1502,11 +2609,12 @@ export class EniwanRuntime {
             const order = this.vm.drawOrder();
             this.spritePass.begin();
             drawLayeredScene(this.spritePass, this.vm, this.textures,
-                previewPainted ? null : (objectIndex) => {
-                    const layer = this._penLayer(objectIndex);
-                    return layer?.presentationTex || layer?.tex;
-                },
-                order);
+                previewPainted
+                    ? (objectIndex) => this._overlayPenTexture(objectIndex)
+                    : (objectIndex) => {
+                        return this._penPresentationTexture(objectIndex);
+                    },
+                order, { hasSceneCompletedPen: this._hasCompletedMeaningfulPenInScene(this.vm?.sceneIndex ?? 0) });
             this.spritePass.end();
 
             this.frameVertices = previewVertices
@@ -1519,7 +2627,7 @@ export class EniwanRuntime {
 
             this.ticksRun += ticks;
             this.framesDrawn += 1;
-            this.contentUpdates += 1;
+            this._recordContentUpdate();
             this._sample(frameStart, logicEnd - logicStart, performance.now() - logicEnd, now);
             if (this.hooks.onPaint) this.hooks.onPaint();
             if (interactive && this.hooks.onInputFrame) this.hooks.onInputFrame();
@@ -1570,6 +2678,12 @@ export class EniwanRuntime {
             m.rafHz = this.rafCalls > 0 ? (this.rafCalls * 1000) / sampleTime : 60;
             m.tickHz = this.ticksRun > 0 ? (this.ticksRun * 1000) / sampleTime : 60;
             m.completedTickHz = m.tickHz;
+            m.simulationHz = m.completedTickHz;
+            m.computeLevel = this.computeLevel;
+            m.turbo = this.turbo;
+            m.dororongActive = this.dororongMode;
+            m.axolotlActive = this.axolotlMode;
+            m.dororongBatches = this._dororongBatchesRun || 0;
             m.renderScale = this.renderScale;
             m.backingWidth = this.canvas?.width || 0;
             m.backingHeight = this.canvas?.height || 0;
@@ -1584,7 +2698,11 @@ export class EniwanRuntime {
     }
 
     dispose() {
+        this._canvasResizeObserver?.disconnect();
+        this.openFills?.dispose();
+        if (this.pixelSurfaceTexture) this.gl.deleteTexture(this.pixelSurfaceTexture);
         this.pause();
+        if (this.sounds) this.sounds.dispose();
         if (this.nativeRenderer) this.nativeRenderer.dispose();
         if (this.objPreview) this.objPreview.dispose();
         this.batcher.dispose();
@@ -1592,6 +2710,7 @@ export class EniwanRuntime {
         for (const layer of this.penLayers.values()) layer.dispose();
         this.penLayers.clear();
         this.textures.dispose();
+        if (this.workerClient) this.workerClient.dispose();
     }
 }
 

@@ -14,7 +14,9 @@
  * 티어 1로 떨어졌는데 에러는 하나도 안 났다. 그래서 분석기와 컴파일러 **입구에서**
  * 부른다 — 바깥에서 부르는 걸 잊을 수 있는 자리에 두면 같은 사고가 반복된다.
  *
- * 멱등이다. 이미 배열이면 손대지 않으므로 이중 호출 비용은 타입 검사뿐이다.
+ * 서버의 구형 함수는 [정의 머리, 본문…], 로컬 내보내기는 머리.statements[0]에
+ * 본문을 저장한다. 실행기가 두 경로에서 같은 함수를 읽도록 여기서 통일한다.
+ * 멱등이며 이미 정규화한 본문을 중복으로 붙이지 않는다.
  */
 
 /** @param {object} project 파싱된 project.json @returns {object} 같은 객체(제자리 수정) */
@@ -29,6 +31,23 @@ export function normalizeProject(project) {
     for (const fn of project.functions || []) {
         if (fn && typeof fn.content === 'string') {
             fn.content = parseOrEmpty(fn.content, `functions[${fn.id || '?'}].content`);
+        }
+        for (const thread of fn?.content || []) {
+            if (!Array.isArray(thread)) continue;
+            for (let i = 0; i < thread.length; i += 1) {
+                const head = thread[i];
+                if (head?.type !== 'function_create' && head?.type !== 'function_create_value') continue;
+                // A nested definition is already canonical. Never also execute
+                // detached blocks or fold a separate thread into this function.
+                if ((head.statements || []).some(body => body?.length)) continue;
+                let end = i + 1;
+                while (end < thread.length) {
+                    const type = thread[end]?.type || '';
+                    if (type.startsWith('function_create') || type.startsWith('when_')) break;
+                    end += 1;
+                }
+                if (end > i + 1) head.statements = [thread.splice(i + 1, end - i - 1)];
+            }
         }
     }
     return project;
@@ -59,7 +78,13 @@ export function assetSrc(asset, kind = 'image') {
         // 꾸러미에서 꺼낸 그림). 그대로 쓴다 — 같은 문맥에서 만든 주소라
         // 텍스처로 올려도 교차 출처가 되지 않는다.
         if (/^(blob:|data:)/.test(url)) return url;
+        if (url.includes('_1x1.png')) {
+            return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAA=';
+        }
         if (/^(https?:)?\/\//.test(url) || url.startsWith('/')) return url;
+        if (url.includes('entry-js/images/media/')) {
+            return `/lib/${url.slice(url.indexOf('entry-js/images/media/'))}`;
+        }
         // `temp/…` 같은 꾸러미 안의 상대 경로. 여기서 끝낸다 — **filename 규칙으로
         // 넘기지 않는다.** 로컬에서 만든 그림도 `filename`은 들고 있어서, 규칙을
         // 적용하면 서버에 없는 `/uploads/…` 주소가 멀쩡한 모양처럼 나온다. 그러면
@@ -71,8 +96,13 @@ export function assetSrc(asset, kind = 'image') {
     const ext = kind === 'sound'
         ? (typeof asset.ext === 'string' && asset.ext ? asset.ext : '.mp3')
         : `.${asset.imageType || 'png'}`;
-    const dir = kind === 'sound' ? 'sound' : 'image';
-    return `/uploads/${name.slice(0, 2)}/${name.slice(2, 4)}/${dir}/${name}${ext}`;
+    // Entry's sound store does not have the `sound/` directory used by packed
+    // `.ent` files.  Entry.getSoundPath builds `/uploads/aa/bb/name.mp3`, while
+    // pictures use `/uploads/aa/bb/image/name.png`.
+    if (kind === 'sound') {
+        return `/uploads/${name.slice(0, 2)}/${name.slice(2, 4)}/${name}${ext}`;
+    }
+    return `/uploads/${name.slice(0, 2)}/${name.slice(2, 4)}/image/${name}${ext}`;
 }
 
 /**
@@ -115,13 +145,29 @@ export function stageOf(project) {
     const objects = (project?.objects || []).map((object, index) => {
         const sprite = object?.sprite || {};
         const e = object?.entity || {};
-        const pictures = (sprite.pictures || []).map((p) => ({
-            id: String(p?.id ?? ''),
-            name: String(p?.name ?? ''),
-            width: Number(p?.dimension?.width) || 0,
-            height: Number(p?.dimension?.height) || 0,
-            src: assetSrc(p, 'image'),
-        }));
+        const pictures = (sprite.pictures || []).map((p) => {
+            const src = assetSrc(p, 'image');
+            const name = p?.filename;
+            let pngSrc = p?.pngurl || null;
+            if (!pngSrc && name && typeof name === 'string' && name.length >= 4) {
+                if (p?.imageType === 'svg' || (typeof p?.fileurl === 'string' && /\.svg$/i.test(p.fileurl))) {
+                    pngSrc = `/uploads/${name.slice(0, 2)}/${name.slice(2, 4)}/image/${name}.png`;
+                }
+            }
+            const isSvg = p?.imageType === 'svg' || (typeof p?.fileurl === 'string' && /\.svg$/i.test(p.fileurl));
+            return {
+                id: String(p?.id ?? ''),
+                name: String(p?.name ?? ''),
+                width: Number(p?.dimension?.width) || 0,
+                height: Number(p?.dimension?.height) || 0,
+                src,
+                origSrc: src,
+                svgSrc: isSvg ? src : null,
+                pngSrc,
+                imageType: p?.imageType || (isSvg ? 'svg' : 'png'),
+                svgHead: p?.svgHead || null,
+            };
+        });
         const sounds = (sprite.sounds || []).map((s) => ({
             id: String(s?.id ?? ''),
             name: String(s?.name ?? ''),
@@ -129,12 +175,23 @@ export function stageOf(project) {
             src: assetSrc(s, 'sound'),
         }));
         let shape = pictures.findIndex((p) => p.id === String(object?.selectedPictureId ?? ''));
-        if (shape < 0) shape = pictures.length ? 0 : -1;
+        let fontStr = String(e.font || object?.font || '').trim();
+        let fontSize = Number(e.fontSize || object?.fontSize) || 0;
+        if (!fontSize) {
+            const match = fontStr.match(/(\d+(?:\.\d+)?)px/i);
+            if (match) fontSize = parseFloat(match[1]);
+            else fontSize = 16;
+        }
+        if (!fontStr || fontStr.includes('undefined')) {
+            fontStr = `${fontSize}px sans-serif`;
+        }
         return {
             index,
             id: String(object?.id ?? `object${index}`),
             name: String(object?.name ?? `object${index}`),
             objectType: object?.objectType === 'textBox' ? 'textBox' : 'sprite',
+            scriptCount: Array.isArray(object?.script) ? object.script.length : 0,
+            script: Array.isArray(object?.script) ? object.script : [],
             // 회전 방식. 'free'가 아니면 엔진은 회전을 **0으로 눌러** 두고,
             // 'vertical'에서는 이동방향을 바꿀 때 돌지 않고 좌우로 뒤집는다.
             // 이걸 안 들고 오면 좌우회전 오브젝트가 EniwanVM에서만 빙빙 돈다.
@@ -159,8 +216,8 @@ export function stageOf(project) {
                 height: Number(e.height) || (shape >= 0 ? pictures[shape].height : 0),
                 visible: e.visible === undefined ? true : !!e.visible,
                 text: String(e.text || object?.text || ''),
-                font: String(e.font || object?.font || ''),
-                fontSize: Number(e.fontSize || object?.fontSize) || 12,
+                font: fontStr,
+                fontSize,
                 color: String(e.colour || e.fontColour || object?.colour || object?.fontColour || '#000000'),
                 background: String(e.bgColor || object?.bgColor || 'transparent'),
                 textAlign: Number(e.textAlign ?? object?.textAlign) || 0,

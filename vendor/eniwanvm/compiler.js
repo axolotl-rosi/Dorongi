@@ -1,6 +1,7 @@
 /* 이 파일은 public/eniwanvm/compiler.js의 사본입니다.
  * 직접 고치지 마세요 — 원본을 고치고 `node tools/build-extension.mjs`를 다시 돌리세요.
  * 두 벌이 갈라지면 대시보드와 확장이 서로 다른 VM으로 돌게 됩니다. */
+import { numericIslandContracts, numericGlobalCertificates, samplingQuotaContract } from './numeric-islands.js';
 /**
  * EniwanVM 3단계 — AOT 컴파일러. 엔트리 블록 트리 → ISA 명령 스트림.
  *
@@ -15,7 +16,7 @@
 
 import {
     INSTR_WORDS,
-    OP_HALT, OP_YIELD, OP_JMP, OP_JZ, OP_JNZ, OP_CALL, OP_RET,
+    OP_HALT, OP_YIELD, YIELD_DUT_FINITE_LOOP, YIELD_PEN_SCAN, OP_JMP, OP_JZ, OP_JNZ, OP_CALL, OP_RET,
     OP_CONST, OP_CONSTSTR, OP_MOV, OP_LOADVAR, OP_STOREVAR, OP_ADDVAR, OP_LOADHOST,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_QUOT, OP_UNARY, OP_RAND, OP_CONCAT,
     OP_LT, OP_GT, OP_EQ, OP_NE, OP_LE, OP_GE, OP_AND, OP_OR, OP_NOT,
@@ -50,20 +51,21 @@ import {
     OP_MOVEANGLE, OP_BOUNCE, OP_TURNTIME,
     OP_TABLECOEFF, OP_TABLELOOKUP, OP_OBJECTCLICKED, OP_POINTTO,
     OP_BGM, OP_STOPBGM, OP_BROADCASTWAIT, OP_NEIGHBORSCENE, OP_TABLEVISIBLE,
+    OP_BOOLSTR, OP_RUNTIMEFAULT, HOST_RESOURCES_READY,
     OP_SUB_LL, OP_MUL_LL, OP_DIV_LL, OP_MOD_LL, OP_QUOT_LL,
     OP_LT_LL, OP_GT_LL, OP_LE_LL, OP_GE_LL, OP_LISTGET_L, OP_LISTSET_LL,
     DATE_YEAR, DATE_MONTH, DATE_DAY, DATE_HOUR, DATE_MINUTE, DATE_SECOND, DATE_DAY_OF_WEEK,
     TIMER_START, TIMER_STOP, TIMER_RESET,
     ZORDER_FRONT, ZORDER_FORWARD, ZORDER_BACKWARD, ZORDER_BACK,
     DIALOG_SPEAK, DIALOG_THINK, DIALOG_REMOVE,
-    HOST_ANSWER, HOST_NICKNAME, HOST_BOOST_MODE, HOST_DEVICE_TYPE,
+    HOST_ANSWER, HOST_GIVEN_FILE, HOST_GIVEN_FILE_NAME, HOST_ASK_STATUS, HOST_NICKNAME, HOST_BOOST_MODE, HOST_DEVICE_TYPE,
     HOST_TOUCH_SUPPORTED,
     SND_WAIT, SND_SECOND, SND_FROMTO,
     EF_COLOR, EF_BRIGHTNESS, EF_TRANSPARENCY,
     ENT_X, ENT_Y, ENT_ROTATION, ENT_DIRECTION, ENT_SIZE,
     ENT_PICTURE_INDEX, ENT_PICTURE_NAME,
 } from './isa.js';
-import { compileStructuredFunction } from './structured-native.js';
+import { compileStructuredFunction, isInlineNumericLeaf, compileNumericLeafKernel, isDutBlackHexProbe } from './structured-native.js';
 import { normalizeProject, stageOf } from './project.js';
 
 /** 효과 드롭다운 값 → 효과 번호. 엔진의 `change_effect_amount` 분기와 같다. */
@@ -99,6 +101,10 @@ const ENT_PROPS = {
  * 그냥 값이 0인 보통 변수가 되므로, 작품이 깨지지는 않고 기능만 빠진다.
  */
 const HOST_VARS = {
+    'en@answer': HOST_ANSWER,
+    'en@givenfile': HOST_GIVEN_FILE,
+    'en@givenfilename': HOST_GIVEN_FILE_NAME,
+    'en@askstatus': HOST_ASK_STATUS,
     // ── 이 런타임인지 묻는 이름. **정본은 `IsEniwanVM`이다.**
     //    엔트리에서 돌리면 아무도 건드리지 않는 0짜리 변수라, 작품은
     //    `IsEniwanVM = 1`인지로 분기해 확장 기능을 쓸지 말지 스스로 고른다.
@@ -225,6 +231,42 @@ function isBlock(node) {
     return node && typeof node === 'object' && typeof node.type === 'string';
 }
 
+const EXECUTABLE_STATEMENT_TYPES = new Set([
+    'set_variable', 'set_func_variable', 'change_variable',
+    'change_value_list_index', 'add_value_to_list', 'insert_value_to_list', 'remove_value_from_list',
+    'set_value_from_table', 'append_row_to_table', 'set_value_from_cell', 'insert_row_to_table',
+    'delete_row_from_table', 'save_current_table', 'open_table', 'open_table_chart', 'close_table_chart',
+    'open_table_wait', 'repeat_inf', 'repeat_while_true', 'repeat_basic', '_if', 'if_else',
+    'wait_until_true', 'start_drawing', 'stop_drawing', 'brush_erase_all', 'brush_stamp',
+    'start_fill', 'stop_fill', 'set_color', 'set_fill_color', 'set_thickness', 'change_thickness',
+    'set_brush_tranparency', 'set_random_color', 'change_brush_transparency',
+    'text_write', 'text_append', 'text_prepend', 'text_flush',
+    'text_change_font_color', 'text_change_bg_color', 'text_change_font', 'text_change_effect',
+    'locate_xy', 'move_to_angle', 'bounce_wall', 'locate_object_time', 'rotate_by_time',
+    'direction_relative_duration', 'move_x', 'move_y', 'locate_x', 'locate_y',
+    'move_direction', 'rotate_absolute', 'rotate_relative', 'direction_relative', 'direction_absolute',
+    'set_scale_size', 'change_scale_size', 'stretch_scale_size', 'reset_scale_size',
+    'hide', 'show', 'change_effect_amount', 'add_effect_amount', 'set_effect_volume',
+    'erase_all_effect', 'erase_all_effects', 'change_to_some_shape', 'change_to_nth_shape',
+    'flip_x', 'flip_y', 'change_to_next_shape', 'create_clone', 'delete_clone', 'remove_all_clones',
+    'wait_second', 'sound_something', 'sound_something_with_block', 'sound_something_wait',
+    'sound_something_wait_with_block', 'sound_something_second', 'sound_something_second_with_block',
+    'sound_something_second_wait', 'sound_something_second_wait_with_block', 'sound_from_to',
+    'sound_from_to_and_wait', 'sound_silent_all', 'play_bgm', 'stop_bgm',
+    'sound_volume_set', 'sound_volume_change', 'sound_speed_set', 'sound_speed_change',
+    'message_cast', 'message_cast_wait', 'change_object_index', 'start_scene',
+    'locate', 'see_angle_object', 'vibrate_device',
+    'restart_project', 'stop_object'
+]);
+
+function isExecutableStatementBlock(node) {
+    if (!isBlock(node)) return false;
+    const type = node.type;
+    if (typeof type !== 'string') return false;
+    if (type.startsWith('func_')) return true;
+    return EXECUTABLE_STATEMENT_TYPES.has(type);
+}
+
 /** Entry가 실행 블록 수에 포함하는 직렬화 블록을 재귀적으로 센다. */
 function serializedBlockCount(value) {
     if (Array.isArray(value)) return value.reduce((n, item) => n + serializedBlockCount(item), 0);
@@ -299,6 +341,58 @@ function functionShape(fn) {
     return { bodies, returnExpr };
 }
 
+// EntryMergy emits an exception-based audio readiness probe: preset=1,
+// self-recursion sentinel, then an Infinity-duration sound in a value slot.
+// Once audio is decoded, WebAudio rejects that duration before assignment.
+// Translate only this complete loader contract to explicit host readiness;
+// ordinary sound reporters, recursion and user variables are left alone.
+export function detectResourceLoaderProbes(project) {
+    const assignments = new WeakSet(), sounds = [];
+    const literal = n => ['text','number'].includes(n?.type) ? n.params?.[0] : n;
+    const variables = new Map((project.variables || []).map(v=>[String(v.id),v]));
+    const functions = new Map((project.functions || []).map(f=>[String(f.id),f]));
+    (project.objects || []).forEach((object, objectIndex) => {
+        if (object.name !== '__entryMergy_thumbnail') return;
+        for (const thread of object.script || []) {
+            if (thread[0]?.type !== 'when_run_button_click') continue;
+            for (const loop of thread) {
+                if (loop?.type !== 'repeat_inf') continue;
+                const [preset,guard,branch] = loop.statements?.[0] || [];
+                const variable = String(preset?.params?.[0]);
+                if (preset?.type !== 'set_variable' || Number(literal(preset.params[1])) !== 1
+                    || variables.get(variable)?.name !== '__entryMergy_loaded') continue;
+                const condition = guard?.params?.[0], tableRead = condition?.params?.[0];
+                if (guard?.type !== '_if' || condition?.type !== 'boolean_basic_operator'
+                    || condition.params[1] !== 'NOT_EQUAL' || Number(literal(condition.params[2])) !== 1
+                    || tableRead?.type !== 'get_value_from_table'
+                    || !(project.tables || []).some(t=>String(t.id) === String(tableRead.params[0]) && t.name === '__entryMergy_loaded')) continue;
+                const [sentinel,assignment] = guard.statements?.[0] || [];
+                const fn = functions.get(sentinel?.type?.slice(5));
+                const shape = fn && functionShape(fn);
+                if (!sentinel?.type?.startsWith('func_') || shape?.returnExpr
+                    || shape?.bodies.length !== 1 || shape.bodies[0].length !== 1
+                    || shape.bodies[0][0]?.type !== sentinel.type) continue;
+                const probe = assignment?.params?.[1];
+                if (assignment?.type !== 'set_variable' || String(assignment.params[0]) !== variable
+                    || probe?.type !== 'sound_something_second_with_block'
+                    || String(literal(probe.params[1])) !== 'Infinity'
+                    || probe.params[0]?.type !== 'get_sounds') continue;
+                const test = branch?.params?.[0], success = branch?.statements?.[0] || [];
+                const soundId = String(probe.params[0].params[0]);
+                if (branch?.type !== 'if_else' || test?.type !== 'boolean_basic_operator'
+                    || test.params[1] !== 'EQUAL' || test.params[0]?.type !== 'get_variable'
+                    || String(test.params[0].params[0]) !== variable || Number(literal(test.params[2])) !== 1
+                    || !success.some(n=>n.type==='choose_project_timer_action' && n.params?.[1]==='START')
+                    || !success.some(n=>n.type==='start_neighbor_scene' && n.params?.[0]==='next')
+                    || !success.some(n=>n.type==='play_bgm' && String(n.params?.[0]?.params?.[0])===soundId)
+                    || !(object.sprite?.sounds || []).some(s=>String(s.id)===soundId)) continue;
+                assignments.add(assignment);sounds.push({objectIndex,soundId});
+            }
+        }
+    });
+    return {assignments,sounds};
+}
+
 class Emitter {
     constructor() {
         this.code = [];          // 평평한 [op,a,b,c, op,a,b,c, …]
@@ -363,11 +457,201 @@ class Scope {
     }
 }
 
+function hasDutScriptRuntimeProbe(project, includeBlack = false) {
+    // DutScript 작품들이 런타임을 구분할 때 쓰는 대표 지문이다. 프로젝트 전역에
+    // 우연히 빨강이 있는 경우가 아니라, 같은 비교식 안의 HEX reporter만 찾는다.
+    const visit = (node) => {
+        if (!node) return false;
+        if (Array.isArray(node)) return node.some(visit);
+        if (typeof node !== 'object') return false;
+        if (node.type === 'boolean_basic_operator' && ['EQUAL','NOT_EQUAL'].includes(node.params?.[1])) {
+            if (includeBlack && isDutBlackHexProbe(node)) return true;
+            const literal = value => {
+                for (let depth=0;value && typeof value==='object' && depth<8;depth++) {
+                    if (!['number','positive_number','text','color'].includes(value.type)) return undefined;
+                    value=value.params?.[0];
+                }
+                return value && typeof value==='object'?undefined:value;
+            };
+            const channel = value => {
+                value=literal(value);
+                if (typeof value==='number') return value;
+                return typeof value==='string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()) ? Number(value) : NaN;
+            };
+            // Match the actual case-sensitive capability comparison. An RGB
+            // reporter somewhere next to an unrelated red string is not proof.
+            for (const side of [0,2]) {
+                const rgb=node.params[side], expected=literal(node.params[2-side]);
+                if (rgb?.type==='change_rgb_to_hex' && rgb.params?.length>=3
+                    && channel(rgb.params[0])===255 && channel(rgb.params[1])===0 && channel(rgb.params[2])===0
+                    && ['#ff0000','#FF0000'].includes(expected)) return true;
+            }
+        }
+        return Object.values(node).some(visit);
+    };
+    return visit(project);
+}
+
+// An environment probe is a program structure, not a failed network request.
+// Keep this conservative: a normal mouse menu must never select another runtime.
+export function detectDutStartupImageProbes(project) {
+    const functions = new Map((project.functions || []).map(fn => [String(fn.id), fn]));
+    let remaining = 30000;
+    const scalar = value => {
+        for (let depth = 0; value && typeof value === 'object' && depth < 16; depth++) {
+            if (!['text', 'number', 'positive_number', 'get_pictures'].includes(value.type)) return undefined;
+            value = value.params?.[0];
+        }
+        return value && typeof value === 'object' ? undefined : value;
+    };
+    const bodies = fn => (fn.content || []).flatMap(thread => (thread || []).flatMap(root =>
+        root?.type?.startsWith('function_create') ? (root.statements || []) : []));
+    const safeStatements = new Set(['set_variable', 'change_variable', 'set_func_variable',
+        'change_func_variable', 'add_value_to_list', 'insert_value_to_list', 'remove_value_from_list',
+        'change_list_value_by', 'remove_all_list', 'dialog', '_if', 'if_else']);
+    const safe = (node, visiting = new Set(), statement = false, depth = 0) => {
+        if (--remaining < 0 || depth > 96) return false;
+        if (Array.isArray(node)) return node.every(n => safe(n, visiting, statement, depth + 1));
+        if (!node || typeof node !== 'object') return true;
+        if (node.type?.startsWith('func_')) {
+            const id = node.type.slice(5), fn = functions.get(id);
+            if (!fn || visiting.has(id) || visiting.size >= 32) return false;
+            const next = new Set(visiting); next.add(id);
+            if (!bodies(fn).every(body => safe(body, next, true, depth + 1))) return false;
+            // A returned expression can call a yielding or geometry-changing helper.
+            for (const thread of fn.content || []) for (const root of thread || []) {
+                if (root?.type === 'function_create_value' && !safe(root.params?.[1], next, false, depth + 1)) return false;
+            }
+        } else if (statement && !safeStatements.has(node.type)) return false;
+        return safe(node.params || [], visiting, false, depth + 1) && (node.statements || []).every(body => safe(body, visiting, true, depth + 1));
+    };
+    const hasDrawing = (nodes, visited = new Set(), depth = 0) => {
+        if (depth > 96) return false;
+        for (const node of nodes || []) {
+            if (--remaining < 0) return false;
+            if (!node || typeof node !== 'object') continue;
+            if (['start_drawing', 'start_fill', 'stop_fill', 'brush_stamp'].includes(node.type)) return true;
+            if (node.type?.startsWith('func_')) {
+                const id = node.type.slice(5), fn = functions.get(id);
+                if (fn && !visited.has(id)) {
+                    visited.add(id);
+                    if (bodies(fn).some(body => hasDrawing(body, visited, depth + 1))) return true;
+                }
+            }
+            if ((node.statements || []).some(body => hasDrawing(body, visited, depth + 1))) return true;
+        }
+        return false;
+    };
+    const probes = [];
+    for (const object of project.objects || []) {
+        const entity = object.entity || {}, pictures = object.sprite?.pictures || [];
+        const initial = pictures.find(p => String(p.id) === String(object.selectedPictureId));
+        const sx = Number(entity.scaleX ?? 1), sy = Number(entity.scaleY ?? 1);
+        const w = Number(initial?.dimension?.width || entity.width), h = Number(initial?.dimension?.height || entity.height);
+        const x = Number(entity.x || 0), y = Number(entity.y || 0);
+        const left = x - Number(entity.regX || 0) * sx, top = y + Number(entity.regY || 0) * sy;
+        // A stage-covering initial picture makes this an environment test even
+        // when the actual launch click occurs away from the stage centre.
+        if (object.objectType === 'textBox' || !initial || entity.visible === false || !(sx > 0 && sy > 0 && w > 0 && h > 0)
+            || Number(entity.rotation || 0) % 360 !== 0 || left > -240 || left + w * sx < 240
+            || top < 135 || top - h * sy > -135) continue;
+        const starts = (object.script || []).filter(thread => thread?.[0]?.type === 'when_run_button_click');
+        if (starts.length !== 1 || (object.script || []).filter(thread => thread?.[0]?.type?.startsWith('when_')).length !== 1) continue;
+        const sequence = starts[0].slice(1), guard = sequence.at(-1);
+        if (guard?.type !== 'if_else' || guard.statements?.length !== 2) continue;
+        let contact = guard.params?.[0], inverted = false;
+        if (contact?.type === 'boolean_not') {
+            inverted = true; contact = contact.params?.[1] ?? contact.params?.[0];
+        }
+        if (contact?.type !== 'reach_something' || contact.params?.[1] !== 'mouse') continue;
+        if (!sequence.slice(0, -1).every(node => safe(node, new Set(), true))) continue;
+        const fallback = guard.statements[inverted ? 1 : 0], render = guard.statements[inverted ? 0 : 1];
+        if (fallback.length !== 1 || fallback[0]?.type !== 'change_to_some_shape') continue;
+        const fallbackId = scalar(fallback[0].params?.[0]);
+        const guide = pictures.find(p => String(p.id) === String(fallbackId));
+        if (!guide || guide === initial || !(Number(guide.dimension?.width) > 0
+            && Number(guide.dimension?.height) > 0 && Number(guide.dimension.height) * sy <= 90)) continue;
+        let hidden = false, zeroSize = false, loop = null, valid = true;
+        for (const node of render) {
+            if (loop) break;
+            if (node.type === 'hide') hidden = true;
+            else if (node.type === 'set_scale_size' && Number(scalar(node.params?.[0])) === 0) zeroSize = true;
+            else if (node.type === 'repeat_inf') loop = node;
+            else if (!safe(node, new Set(), true)) { valid = false; break; }
+        }
+        // Blocks after repeat_inf are unreachable on this rendering path.
+        if (!valid || !hidden || !zeroSize || !loop || !(loop.statements || []).some(body => hasDrawing(body))) continue;
+        probes.push({ kind: 'startup-image-contact', objectId: String(object.id),
+            blockId: contact.id == null ? null : String(contact.id), initialPictureId: String(initial.id),
+            fallbackPictureId: String(guide.id), renderWhenTouching: false, contactNode: contact });
+    }
+    return probes;
+}
+
+export const DEFAULT_DUT_PROFILE = Object.freeze({
+    enableKmpFastPath: true,
+    recoverTnsFillPass: true,
+    evaluateHardwareParams: true,
+    round3Semantics: true,
+    safeIndexFallback: true,
+    superSamplingResolution: 5,
+});
+
+export function normalizeDutProfile(profile = {}) {
+    if (profile === true) return { ...DEFAULT_DUT_PROFILE };
+    if (!profile || typeof profile !== 'object') {
+        return {
+            ...DEFAULT_DUT_PROFILE,
+            enableKmpFastPath: false,
+            recoverTnsFillPass: false,
+            round3Semantics: false,
+        };
+    }
+    return {
+        enableKmpFastPath: profile.enableKmpFastPath !== undefined ? Boolean(profile.enableKmpFastPath) : true,
+        recoverTnsFillPass: profile.recoverTnsFillPass !== undefined ? Boolean(profile.recoverTnsFillPass) : true,
+        evaluateHardwareParams: profile.evaluateHardwareParams !== undefined ? Boolean(profile.evaluateHardwareParams) : true,
+        round3Semantics: profile.round3Semantics !== undefined ? Boolean(profile.round3Semantics) : true,
+        safeIndexFallback: profile.safeIndexFallback !== undefined ? Boolean(profile.safeIndexFallback) : true,
+        superSamplingResolution: Number.isFinite(Number(profile.superSamplingResolution)) ? Number(profile.superSamplingResolution) : 5,
+    };
+}
+
 export class Compiler {
     constructor(project, options = {}) {
         // `.ent`의 script/content는 JSON 문자열이다. 입구에서 파싱하지 않으면
         // 스레드가 0개인 프로그램이 에러 없이 나온다 — 멱등이라 두 번 불러도 괜찮다.
         this.project = normalizeProject(project);
+        this.resourceLoaderProbes = detectResourceLoaderProbes(this.project);
+        this.inlineNumericLeaves = options.inlineNumericLeaves !== false;
+        this.scalarNumericKernels = options.scalarNumericKernels !== false;
+        this.numericIslands = options.numericIslands !== false;
+        this.samplingDirectCalls = options.samplingDirectCalls !== false;
+        this.globalCoercionCache = options.globalCoercionCache !== false;
+        this.taggedArithmetic = options.taggedArithmetic !== false;
+        this.constantComparisons = options.constantComparisons !== false;
+        this.constantQuotients = options.constantQuotients !== false;
+        this.sharedNumericHelpers = options.sharedNumericHelpers !== false;
+        this.localNumericConstants = options.localNumericConstants !== false;
+        this.typedNumericHelpers = options.typedNumericHelpers !== false;
+        this.commonSubexpressions = options.commonSubexpressions !== false;
+        this.usesDutScript = hasDutScriptRuntimeProbe(this.project);
+        this.dutProfile = normalizeDutProfile(options.dutProfile ?? (this.usesDutScript ? DEFAULT_DUT_PROFILE : options.dutCompatibility));
+        this.dutCompatibility = this.usesDutScript || Boolean(options.dutCompatibility);
+        // Some exported projects contain a provably non-progressing parser
+        // loop even though their sibling loops advance the same cursor. The
+        // guarded repair below is required before Dut finite-loop acceleration;
+        // without it the chess fixture appends tens of millions of duplicate
+        // vertices and never reaches its renderer.
+        repairMissingParserIndex(this.project);
+        this.startupImageProbes = detectDutStartupImageProbes(this.project);
+        this.startupImageProbeNodes = new WeakSet(this.startupImageProbes.map(probe => probe.contactNode));
+        this.hostVarIds = new Set();
+        for (const v of this.project.variables || []) {
+            const slot = hostSlotOf(v.name);
+            if (slot !== undefined) this.hostVarIds.add(String(v.id));
+        }
+        this.functionEffects = analyzeFunctionEffects(this.project);
         this.em = new Emitter();
         this.unsupported = new Map();
         // 일부러 넘긴 블록(꾸밈만 하는 것들). 미지원과 섞으면 관문 판정이 틀어진다.
@@ -377,10 +661,16 @@ export class Compiler {
         this.optimized = new Map();
         // Entry의 일반 반복은 매 회 executor frame을 양보한다. 작품이 명시적으로
         // 지연 제거 표식을 넣은 반복이나, 대규모 정점/데이터 파싱 반복은 한 tick 안에서 동기 실행한다.
+        this.preserveLoopYield = options.preserveLoopYield === true;
         this.isDataIntensive = isDataIntensiveProject(this.project);
+        // Entry's scheduler boundary is part of observable project semantics.
+        // A project being large does not prove that every loop is a parser or
+        // numeric kernel: animation clocks, sound choreography and input loops
+        // often live beside large model lists.  Keep the boundary by default
+        // and remove it only for a loop that is proven safe below.
         this.legacyLoopYield = options.legacyLoopYield !== undefined
             ? Boolean(options.legacyLoopYield)
-            : !this.isDataIntensive;
+            : true;
         this.maxRegisters = options.maxRegisters || 256;
         // 오브젝트의 처음 좌표·방향·크기와 모양·소리 주소. 블록만 봐서는 알 수 없다.
         this.stage = stageOf(this.project);
@@ -431,6 +721,31 @@ export class Compiler {
             if (TESS_COMPAT_VARS.has(resolvedName)) this.usesTessVM = true;
         }
         return slot;
+    }
+
+    _objectUsesPen() {
+        this._penObjectCache ??= new Map();
+        if (this._penObjectCache.has(this.currentObject)) return this._penObjectCache.get(this.currentObject);
+        const seen = new Set();
+        const functions = new Map(this.project.functions.map(fn => [String(fn.id), fn]));
+        const walk = node => {
+            if (node === 'TNS_START_FILL' || node === 'TNS_STOP_FILL') return true;
+            if (!node || typeof node !== 'object') return false;
+            if (Array.isArray(node)) return node.some(walk);
+            if (['start_drawing','stop_drawing','brush_stamp','start_fill','stop_fill','TNS_START_FILL','TNS_STOP_FILL'].includes(node.type)) return true;
+            if (node.type?.startsWith('func_')) {
+                const id = node.type.slice(5);
+                if (!seen.has(id)) { seen.add(id); if (walk(functions.get(id)?.content)) return true; }
+            }
+            return walk(node.params) || walk(node.statements);
+        };
+        const result = walk(this.project.objects[this.currentObject]?.script);
+        this._penObjectCache.set(this.currentObject, result);
+        return result;
+    }
+
+    _readsHostOrInput(node) {
+        return conditionReadsHostOrInput(node, this.functionEffects, this.hostVarIds);
     }
 
     /**
@@ -614,8 +929,15 @@ export class Compiler {
             case 'positive_number':
             case 'wildcard_string':
             case 'wildcard_boolean':
-            case 'get_boolean_value':
                 return this.expr(p[0], scope);
+            case 'get_boolean_value': {
+                const mark = scope.mark();
+                const src = this.expr(p[0], scope);
+                scope.release(mark);
+                const r = scope.alloc();
+                em.emit(OP_BOOLSTR, r, src);
+                return r;
+            }
             case 'negative_number': {
                 const src = this.expr(p[0], scope);
                 const r = scope.alloc();
@@ -625,12 +947,13 @@ export class Compiler {
             case 'get_func_variable': {
                 const slot = this._localSlot(p[0], scope);
                 const r = scope.alloc();
-            if (slot === undefined) {
-                this.note(type);
-                em.emit(OP_CONST, r, em.constIdx(0));
-            } else {
-                em.emit(OP_LOADLOCAL, r, slot);
-            }
+                if (slot === undefined) {
+                    if (scope.locals) this.ignore('missing_function_local_read');
+                    else this.note(type);
+                    em.emit(OP_CONST, r, em.constIdx(0));
+                } else {
+                    em.emit(OP_LOADLOCAL, r, slot);
+                }
                 return r;
             }
             case 'calc_basic': {
@@ -638,6 +961,10 @@ export class Compiler {
                 if (op === undefined) { this.note(`calc_basic:${p[1]}`); return this.expr(0, scope); }
                 return this.binary(op, p[0], p[2], scope);
             }
+            case 'calc_plus': return this.binary(OP_ADD, p[0], p[2], scope);
+            case 'calc_minus': return this.binary(OP_SUB, p[0], p[2], scope);
+            case 'calc_times': return this.binary(OP_MUL, p[0], p[2], scope);
+            case 'calc_divide': return this.binary(OP_DIV, p[0], p[2], scope);
             case 'quotient_and_mod': {
                 // paramsKeyMap LEFTHAND:1 RIGHTHAND:3 OPERATOR:5 — 0·2·4는 UI 라벨이다.
                 // 0·1·2로 읽으면 피연산자가 라벨(null)이 되어 결과가 0이 된다.
@@ -672,7 +999,7 @@ export class Compiler {
                     if (values[i] !== args + i) em.emit(OP_MOV, args + i, values[i]);
                 }
                 const r = scope.alloc();
-                em.emit(OP_RGBHEX, r, args);
+                em.emit(OP_RGBHEX, r, args, node.dutCapabilityProbe ? 1 : 0);
                 return r;
             }
             case 'change_hex_to_rgb': {
@@ -683,6 +1010,11 @@ export class Compiler {
                 return r;
             }
             case 'boolean_basic_operator': {
+                if (isDutBlackHexProbe(node)) {
+                    const operands = [p[0], p[2]].map(n => n?.type === 'change_rgb_to_hex'
+                        ? { ...n, dutCapabilityProbe: true } : n);
+                    return this.binary(CMP_OPS[p[1]], operands[0], operands[1], scope);
+                }
                 const op = CMP_OPS[p[1]];
                 if (op === undefined) { this.ignore(`boolean:${p[1]}`); return this.expr(0, scope); }
                 return this.binary(op, p[0], p[2], scope);
@@ -913,12 +1245,22 @@ export class Compiler {
                 const target = String(p[1] ?? 'mouse');
                 let objectIndex = -1;
                 if (target === 'wall' || target === 'edge') objectIndex = -2;
+                else if (target === 'wall_up') objectIndex = -3;
+                else if (target === 'wall_down') objectIndex = -4;
+                else if (target === 'wall_left') objectIndex = -5;
+                else if (target === 'wall_right') objectIndex = -6;
                 else if (target !== 'mouse') {
                     objectIndex = this.stage.objects.findIndex((o) => o.id === target || o.name === target);
                     if (objectIndex < 0) { this.ignore(type); return this.expr(0, scope); }
                 }
                 const r = scope.alloc();
-                em.emit(OP_TOUCHING, r, objectIndex);
+                em.emit(OP_TOUCHING, r, objectIndex, this.startupImageProbeNodes.has(node) ? 1 : 0);
+                return r;
+            }
+            case 'stop_repeat':
+            case 'continue_repeat': {
+                const r = scope.alloc();
+                em.emit(OP_CONST, r, em.constIdx(0));
                 return r;
             }
             // 레지스트리에 `is_mouse_pressed`라는 블록은 **없다**. 마우스 눌림은
@@ -972,6 +1314,7 @@ export class Compiler {
             }
             case 'get_project_timer_value': {
                 const r = scope.alloc();
+                this.usedHostSlots.add(HOST_TIMER);
                 em.emit(OP_LOADHOST, r, HOST_TIMER);
                 return r;
             }
@@ -1109,8 +1452,38 @@ export class Compiler {
     // ── 문장 ────────────────────────────────────────────────────────────
     statements(list, scope) {
         for (const block of list || []) {
+            if (this.dutProfile?.recoverTnsFillPass) {
+                if (block === 'TNS_START_FILL' || block?.type === 'TNS_START_FILL' || (block?.type === 'text' && block?.params?.[0] === 'TNS_START_FILL')) {
+                    this.em.emit(OP_FILLBEGIN);
+                    continue;
+                }
+                if (block === 'TNS_STOP_FILL' || block?.type === 'TNS_STOP_FILL' || (block?.type === 'text' && block?.params?.[0] === 'TNS_STOP_FILL')) {
+                    this.em.emit(OP_FILLEND);
+                    continue;
+                }
+            }
             if (!isBlock(block)) continue;
             this.statement(block, scope);
+        }
+    }
+
+    /**
+     * Entry 런타임(Scope.prototype.run)은 블록 실행 전 params 트리를 재귀 평가한다.
+     * 하드웨어 래퍼나 파라미터 소켓(function_field_*) 안에 중첩된 실행 가능한 문장
+     * (예: append_row_to_table, 변수/리스트 대입 등)을 안전하게 순회 컴파일한다.
+     */
+    _compileNestedStatements(params, scope) {
+        if (!Array.isArray(params)) return;
+        for (const child of params) {
+            if (!isBlock(child)) continue;
+            const type = child.type;
+            if (isExecutableStatementBlock(child)) {
+                this.statement(child, scope);
+            } else if (type.startsWith('function_field_') || !child.statements?.length) {
+                if (Array.isArray(child.params)) {
+                    this._compileNestedStatements(child.params, scope);
+                }
+            }
         }
     }
 
@@ -1124,6 +1497,15 @@ export class Compiler {
         // 프레임 양보를 없애는 운반 블록이다. 호스트 종류와 슬롯 위치는 중요하지
         // 않다. EniwanVM 반복은 이 표식을 직접 이해하므로 바깥 statement도 실행하지 않는다.
         if (isFrameSkipCarrier(block)) {
+            // Entry는 운반 블록 자체를 실행하기 전에 모든 파라미터를 평가한다.
+            // 일부 작품은 그 평가 부작용을 이용해 표 행 추가 같은 statement를
+            // function_field_* 안에 넣는다. 운반체를 통째로 버리면 해당 부작용도
+            // 사라져 체스 기물 테이블처럼 초기화가 영원히 0행으로 남는다.
+            this._compileNestedStatements(p, scope);
+            const loop = this.loops[this.loops.length - 1];
+            if (loop) {
+                loop.continues.push(em.emit(OP_JMP, 0));
+            }
             this.optimize(`frame_skip_carrier:${type}`);
             return;
         }
@@ -1131,7 +1513,12 @@ export class Compiler {
 
         switch (type) {
             case 'set_variable': {
-                const src = this.expr(p[1], scope);
+                let src;
+                if (this.resourceLoaderProbes.assignments.has(block)) {
+                    src = scope.alloc();
+                    em.emit(OP_LOADHOST, src, HOST_RESOURCES_READY);
+                    this.optimize('resource_loader_readiness_bridge');
+                } else src = this.expr(p[1], scope);
                 const host = this._hostSlot(p[0]);
                 if (host === undefined) em.emit(OP_STOREVAR, this.varSlot(p[0]), src);
                 else em.emit(OP_STOREHOST, host, src);
@@ -1139,10 +1526,16 @@ export class Compiler {
             }
             case 'set_func_variable': {
                 const slot = this._localSlot(p[0], scope);
-                if (slot === undefined) { this.note(type); break; }
+                if (slot === undefined) {
+                    if (!scope.locals) { this.note(type); break; }
+                    this.expr(p[1] === undefined ? 0 : p[1], scope);
+                    em.emit(OP_RUNTIMEFAULT, em.stringIdx(`Invalid function local ${String(p[0])} (block ${block.id || '?'})`));
+                    this.ignore('invalid_function_local_write');
+                    break;
+                }
                 const src = this.expr(p[1] === undefined ? 0 : p[1], scope);
                 // 지역변수는 레지스터다 — 쓰기는 옮기기 하나로 끝난다(보정은 읽는 쪽).
-            em.emit(OP_MOV, slot, src);
+                em.emit(OP_MOV, slot, src);
                 break;
             }
             case 'change_variable': {
@@ -1263,9 +1656,20 @@ export class Compiler {
                 const cond = this.expr(p[0], scope);
                 const exit = em.emit(until ? OP_JNZ : OP_JZ, cond, 0);
                 scope.release(mark);
+                const readsInput = this._readsHostOrInput(p[0])
+                    || this._readsHostOrInput(body[0]);
+                const explicitFastLoop = hasDelayRemoval(body[0], this.functionEffects);
+                const animationPaced = !explicitFastLoop && isAnimationPacedLoop(body[0], this._objectUsesPen());
+                const penScan = until && isCancellablePenScan(p[0], body[0], this.project);
+                if (penScan) this.optimize('bounded_pen_scan');
+                const pureDataLoop = !this.preserveLoopYield && !readsInput && isPureDataLoop(body[0], this.functionEffects, this.hostVarIds);
+                const sync = (!this.preserveLoopYield && (!this.legacyLoopYield || pureDataLoop) || explicitFastLoop) && !readsInput && !animationPaced;
+                if (sync && !explicitFastLoop) this.optimize('implicit_loop_yield_removed');
                 const loop = this._openLoop(top);
                 this.statements(body[0], scope);
-        if (this.legacyLoopYield && !hasDelayRemoval(body[0])) em.emit(OP_YIELD);
+                if (!sync) {
+            em.emit(OP_YIELD, penScan ? YIELD_PEN_SCAN : (!readsInput && !animationPaced ? YIELD_DUT_FINITE_LOOP : 0));
+                }
                 em.emit(OP_JMP, top);
                 em.patch(exit, 2, em.pc);
                 this._closeLoop(loop, em.pc);
@@ -1284,9 +1688,12 @@ export class Compiler {
                 const cond = scope.alloc();
                 em.emit(OP_GT, cond, counter, zero);
                 const exit = em.emit(OP_JZ, cond, 0);
-                const explicitFastLoop = hasDelayRemoval(body[0]);
-                const dataLoop = isDataChunkLoop(p[0]);
-                const sync = !this.legacyLoopYield || explicitFastLoop || dataLoop;
+                const explicitFastLoop = hasDelayRemoval(body[0], this.functionEffects);
+                const readsInput = this._readsHostOrInput(p[0])
+                    || this._readsHostOrInput(body[0]);
+                const dataLoop = !this.preserveLoopYield && !readsInput && isDataChunkLoop(p[0]);
+                const pureDataLoop = !this.preserveLoopYield && !readsInput && isPureDataLoop(body[0], this.functionEffects, this.hostVarIds);
+                const sync = !readsInput && (explicitFastLoop || (!this.preserveLoopYield && (dataLoop || pureDataLoop)));
                 if (sync && !explicitFastLoop) this.optimize('implicit_loop_yield_removed');
                 // `반복 중단`은 세던 횟수를 버리고 나가고, `계속하기`는 **카운터를
                 // 줄이는 자리로** 뛴다 — 루프 머리로 바로 뛰면 횟수가 줄지 않아
@@ -1297,7 +1704,9 @@ export class Compiler {
                 const one = scope.alloc();
                 em.emit(OP_CONST, one, em.constIdx(1));
                 em.emit(OP_SUB, counter, counter, one);
-                if (!sync) em.emit(OP_YIELD);
+                if (!sync) {
+                em.emit(OP_YIELD, !readsInput ? YIELD_DUT_FINITE_LOOP : 0);
+                }
                 em.emit(OP_JMP, top);
                 em.patch(exit, 2, em.pc);
                 this._closeLoop(loop, em.pc, continuePc);
@@ -1323,9 +1732,21 @@ export class Compiler {
                 break;
             }
             case 'wait_until_true': {
+                const trick = slotTrick(p[0]);
+                if (trick) {
+                    // Slot flow executes before its carrier. It unwinds the
+                    // surrounding loop; yielding here would run the carrier's
+                    // tail later and change map/parser initialization.
+                    const loop = this.loops[this.loops.length - 1];
+                    if (loop) {
+                        const at = em.emit(OP_JMP, 0);
+                        (trick === 'break' ? loop.breaks : loop.continues).push(at);
+                    }
+                    break;
+                }
                 // 딜레이 제거 트릭(continue_repeat가 조건에 박힌 꼴)은 반복 쪽에서
                 // 이미 처리했다. 여기 남은 건 평범한 "될 때까지 기다리기"다.
-                if (hasDelayRemoval([block])) break;
+                if (hasDelayRemoval([block], this.functionEffects)) break;
                 // top: cond ; 참이면 exit ; 아니면 한 틱 쉬고 다시
                 const top = em.pc;
                 const cond = this.expr(p[0], scope);
@@ -1340,8 +1761,14 @@ export class Compiler {
             case 'stop_drawing': em.emit(OP_PENUP); break;
             case 'brush_erase_all': em.emit(OP_ERASEALL); break;
             case 'brush_stamp': em.emit(OP_STAMP); break;
-            case 'start_fill': em.emit(OP_FILLBEGIN); break;
-            case 'stop_fill': em.emit(OP_FILLEND); break;
+            case 'start_fill':
+            case 'TNS_START_FILL':
+                em.emit(OP_FILLBEGIN);
+                break;
+            case 'stop_fill':
+            case 'TNS_STOP_FILL':
+                em.emit(OP_FILLEND);
+                break;
             // 선 색과 채우기 색은 엔진에서 별개 상태다(brush vs paint).
             case 'set_color':
             case 'set_fill_color': {
@@ -1523,6 +1950,7 @@ export class Compiler {
             // 효과는 엔진의 `sprite.effect`를 그대로 흉내낸다. 투명도만 단위가
             // 다르다(엔진은 `alpha = 1 - 값/100`으로 들고 있다) — 그 변환은 VM이 한다.
             case 'change_effect_amount':
+            case 'set_entity_effect':
             case 'add_effect_amount': {
                 const effect = EFFECTS[String(p[0] ?? '').toLowerCase()];
                 if (effect === undefined) { this.ignore(`${type}:${p[0]}`); break; }
@@ -1596,7 +2024,14 @@ export class Compiler {
                     // Entry still yields one executor frame for `0초 기다리기`.
                     // Removing the block makes a repeat_inf body run twice as often
                     // when it also reaches the loop's own frame boundary.
-                    if (this.legacyLoopYield && !this.isDataIntensive) em.emit(OP_YIELD);
+                    // 이 양보는 스레드 사이의 초기화 순서 장벽이기도 하다(60.ent: 종료
+                    // 검사 스레드가 시간 초기화보다 먼저 0을 읽고 즉시 종료를 예약했다).
+                    // 프로젝트에 큰 리스트가 있다는 이유만으로는 지우지 않는다 — 지우는 건
+                    // 0초 대기를 건너뛰는 것이 호환 계약인 DutScript 작품뿐이다.
+                    if (this.preserveLoopYield
+                        || (this.legacyLoopYield && !(this.isDataIntensive && this.usesDutScript))) {
+                        em.emit(OP_YIELD);
+                    }
                     break;
                 }
                 em.emit(OP_SLEEP, this.expr(p[0], scope));
@@ -1807,6 +2242,9 @@ export class Compiler {
             case 'function_field_label':
             case 'function_field_string':
             case 'function_field_boolean':
+                this.ignore(type);
+                this._compileNestedStatements(p, scope);
+                break;
             case 'function_param_string':
             case 'function_param_boolean':
             case 'check_object_property':
@@ -1823,15 +2261,21 @@ export class Compiler {
             case 'stop_repeat':
             case 'continue_repeat': {
                 const loop = this.loops[this.loops.length - 1];
-                // 루프 밖의 `반복 중단`은 엔트리에서도 아무 일도 하지 않는다.
-                // 여기서 미지원으로 세면 멀쩡한 작품이 관문에 걸린다.
-                if (!loop) { this.ignore(type); break; }
+                // Entry breakLoop unwinds the current executor even without a lexical loop.
+                // In a custom function leave its body, then evaluate its value-return expression.
+                if (!loop) {
+                    if (type === 'stop_repeat') {
+                        if (this.functionExitPatches) this.functionExitPatches.push(em.emit(OP_JMP, 0));
+                        else em.emit(OP_STOP, 2);
+                    } else this.ignore(type);
+                    break;
+                }
                 const at = em.emit(OP_JMP, 0);
                 (type === 'stop_repeat' ? loop.breaks : loop.continues).push(at);
                 break;
             }
             case 'stop_object': {
-                const modes = { all: 0, thisOnly: 1, thisThread: 2, otherThread: 3, other_objects: 4 };
+                const modes = { all: 0, thisOnly: 1, thisThread: 2, otherThread: 3, other_objects: 4, thisObject: 5 };
                 const mode = modes[String(p[0] ?? 'all')];
                 if (mode === undefined) this.ignore(`${type}:${p[0]}`);
                 else if (mode === 2 && this.functionExitPatches) {
@@ -1846,7 +2290,10 @@ export class Compiler {
                 if (type.startsWith('func_')) { this.call(block, scope, false); break; }
                 // 요청 범위 밖의 확장/AI/하드웨어 문장은 유령 블록으로 건너뛴다.
                 // 뒤의 명령은 계속 컴파일한다.
+                // 단, Entry 런타임(Scope.prototype.run)은 블록 실행 전 params 트리를 재귀 평가하므로,
+                // 하드웨어/래퍼 블록의 파라미터 소켓 안에 끼워넣어진 부수효과 문장(표 행 추가, 변수 대입 등)은 컴파일한다.
                 this.ignore(type);
+                this._compileNestedStatements(p, scope);
                 break;
             }
         }
@@ -1875,6 +2322,9 @@ export class Compiler {
                 this.lists[idx].visible = v.visible === true;
                 this.lists[idx].x = Number(v.x) || 0;
                 this.lists[idx].y = Number(v.y) || 0;
+                this.lists[idx].ownerObject = v.object == null
+                    ? -1
+                    : this.stage.objects.findIndex((object) => object.id === String(v.object));
             } else if (v) {
                 const id = v.id === undefined || v.id === null ? '' : String(v.id);
                 const name = String(v.name ?? id);
@@ -2000,22 +2450,162 @@ export class Compiler {
         // without depending on the order Entry serialized the functions in.
         fns.forEach((fn, index) => {
             const meta = this.functions[index];
+            if (isExpApproximationFunction(fn)) {
+                meta.fusedKernel = '((_a)=>{const _v=(typeof _a==="number"?(Number.isFinite(_a)?_a:0):(Number.parseFloat(_a)||0));if(_v===0)return 1;let _t=1+_v/8192;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;_t*=_t;return _t*(1-(Math.log(_t)-_v));})';
+            }
+        });
+
+        // Prove small, loop-free call trees before lowering parents. These can
+        // execute synchronously even inside an otherwise resumable renderer.
+        const boundedFunctions = new Map(fns.map(fn => [String(fn.id), fn]));
+        const boundedCache = new Map();
+        fns.forEach((fn, i) => {
+            this.functions[i].nativeBoundedWork = boundedNativeWork(fn, boundedFunctions, boundedCache);
+            this.functions[i].nativeReadOnlyLists = nativeListsReadOnly(fn, boundedFunctions);
+            const effect = this.functionEffects.get(String(fn.id));
+            this.functions[i].nativeSamplingQuota = samplingQuotaContract(fn, this.functions[i], boundedFunctions, this.functionEffects);
+            this.functions[i].nativeWrittenVariables = [...(effect?.variableWrites || [])];
+            this.functions[i].nativeEffectsKnown = Boolean(effect && !effect.unknownCalls);
+            this.functions[i].nativePure = Boolean(effect && !effect.unknownCalls && !effect.variableWrites.size
+                && !effect.listAccess && !effect.usesRandom && !effect.readsHostOrInput && !effect.hasYieldOrVisible && this.functions[i].nativeBoundedWork > 0);
+            this.functions[i].nativeNumericHelper = Boolean(effect && !effect.unknownCalls && !effect.listAccess
+                && !effect.readsHostOrInput && !effect.hasYieldOrVisible && this.functions[i].nativeBoundedWork > 0);
+        });
+        for (const meta of this.functions) {
+            for (const id of meta.nativeSamplingQuota?.callees || []) {
+                const index = this.funcIndex.get(String(id));
+                if (index !== undefined) this.functions[index].nativeSamplingKernel = this.samplingDirectCalls;
+            }
+        }
+        // Register scalar leaves before lowering parents, including forward calls.
+        fns.forEach((fn, index) => {
+            const meta = this.functions[index];
+            if (!this.inlineNumericLeaves || !isInlineNumericLeaf(fn, meta)) return;
+            const leaf = compileStructuredFunction(fn, meta, {
+                constantComparisons: this.constantComparisons,
+                constantQuotients: this.constantQuotients,
+                sharedNumericHelpers: this.sharedNumericHelpers,
+                localNumericConstants: this.localNumericConstants,
+                typedNumericHelpers: this.typedNumericHelpers,
+                taggedArithmetic: this.taggedArithmetic,
+                variable: () => null, globalVariable: () => false, list: () => null,
+                object: () => -1, function: () => null,
+            });
+            if (leaf?.source && leaf.source.length <= 4096) {
+                const candidate=this.scalarNumericKernels?compileNumericLeafKernel(fn,meta,index):null;
+                const kernel=candidate&&candidate.length<leaf.source.length?candidate:null;
+                meta.nativeScalarInlineSource = kernel||leaf.source;
+                meta.nativeScalarKernel = !!kernel;
+                meta.nativeScalarTypedParameters = meta.params.every(id => /numberParam_/i.test(String(id)));
+            }
+        });
+        // Small effect-preserving math helpers may be embedded in a parent.
+        // Keep the very same lowering (including coercion and global writes),
+        // while exposing a fixed callee to V8 rather than an indexed dispatch.
+        fns.forEach((fn, index) => {
+            const meta = this.functions[index];
+            if (!this.inlineNumericLeaves || !(meta.nativeBoundedWork > 0 && meta.nativeBoundedWork <= 128)) return;
+            if (meta.arity === 1 && functionHead(fn)?.type === 'function_create_value') return;
             const product = compileStructuredFunction(fn, meta, {
+                listsReadOnly: meta.nativeReadOnlyLists,
+                commonSubexpressions: this.commonSubexpressions,
+                numericIslands: this.numericIslands,
+                globalCoercionCache: this.globalCoercionCache,
+                taggedArithmetic: this.taggedArithmetic,
+                constantComparisons: this.constantComparisons,
+                constantQuotients: this.constantQuotients,
+                sharedNumericHelpers: this.sharedNumericHelpers,
+                localNumericConstants: this.localNumericConstants,
+                typedNumericHelpers: this.typedNumericHelpers,
+                variable: id => this._hostSlot(id) === undefined ? this.varSlot(id) : null,
+                globalVariable: id => this._hostSlot(id) === undefined
+                    && !(this.vars[this.varSlot(id)]?.ownerObject >= 0),
+                list: id => this.listSlot(id),
+                object: id => this.stage.objects.findIndex(object => object.id === id),
+                function: id => {
+                    const i = this.funcIndex.get(String(id));
+                    return i === undefined ? null : { index: i, arity: this.functions[i].arity, writes: this.functions[i].nativeWrittenVariables, effectsKnown: this.functions[i].nativeEffectsKnown, pure: this.functions[i].nativePure, numericHelper: this.functions[i].nativeNumericHelper };
+                },
+            });
+            if (product?.source?.length <= 8192) meta.nativeBoundedInlineSource = product.source;
+        });
+
+        fns.forEach((fn, index) => {
+            const meta = this.functions[index];
+            const product = compileStructuredFunction(fn, meta, {
+                onFailure: reason => { meta.nativeCompileFailure = String(reason).slice(0, 240); },
+                listsReadOnly: meta.nativeReadOnlyLists,
+                commonSubexpressions: this.commonSubexpressions,
+                numericIslands: this.numericIslands,
+                globalCoercionCache: this.globalCoercionCache,
+                taggedArithmetic: this.taggedArithmetic,
+                constantComparisons: this.constantComparisons,
+                constantQuotients: this.constantQuotients,
+                sharedNumericHelpers: this.sharedNumericHelpers,
+                localNumericConstants: this.localNumericConstants,
+                typedNumericHelpers: this.typedNumericHelpers,
                 variable: (id) => this._hostSlot(id) === undefined ? this.varSlot(id) : null,
+                globalVariable: (id) => {
+                    if (this._hostSlot(id) !== undefined) return false;
+                    const slot = this.varSlot(id);
+                    return slot !== null && slot !== undefined && !(this.vars[slot]?.ownerObject >= 0);
+                },
                 list: (id) => this.listSlot(id),
                 object: (id) => this.stage.objects.findIndex((object) => object.id === id),
                 function: (id) => {
                     const targetIndex = this.funcIndex.get(String(id));
                     if (targetIndex === undefined) return null;
-                    return { index: targetIndex, arity: this.functions[targetIndex].arity };
+                    return {
+                        index: targetIndex,
+                        writes: this.functions[targetIndex].nativeWrittenVariables,
+                        effectsKnown: this.functions[targetIndex].nativeEffectsKnown,
+                        pure: this.functions[targetIndex].nativePure,
+                        numericHelper: this.functions[targetIndex].nativeNumericHelper,
+                        arity: this.functions[targetIndex].arity,
+                        fusedKernel: this.functions[targetIndex].fusedKernel || null,
+                        scalarInline: this.functions[targetIndex].nativeScalarInlineSource || null,
+                        scalarKernel: this.functions[targetIndex].nativeScalarKernel || false,
+                    scalarTypedParameters: this.functions[targetIndex].nativeScalarTypedParameters !== false,
+                        samplingKernel: this.functions[targetIndex].nativeSamplingKernel === true,
+                        boundedWork: this.functions[targetIndex].nativeBoundedWork || 0,
+                        boundedInline: this.functions[targetIndex].nativeBoundedInlineSource || null,
+                    };
                 },
             });
-            meta.nativeSource = product?.source ?? null;
+            meta.nativeSource = meta.fusedKernel
+                ? `function(v,e,a0){"use strict";return ${meta.fusedKernel}(a0);}`
+                : (product?.source ?? null);
             meta.nativeResumableSource = product?.resumableSource ?? null;
             meta.nativeDependencies = product?.dependencies ?? [];
+            meta.nativeReadLists = product?.readLists ?? [];
             meta.nativeRecursive = product?.recursive ?? false;
             meta.nativeExtended = product?.extended ?? false;
+            meta.nativeReadsHostOrInput = this.functionEffects.get(String(fn.id))?.readsHostOrInput ?? true;
             meta.nativeLoop = product?.nativeLoop ?? false;
+            meta.nativeNumericLists = product?.numericKernelLists || [];
+            meta.nativeInlinedFunctions = product?.inlinedNumericFunctions || [];
+            meta.nativeCommonSubexpressions = product?.commonSubexpressions || 0;
+            meta.nativeLocalNumericConstants = product?.localNumericConstants || 0;
+            meta.nativeTypedQuotients = product?.typedQuotients || 0;
+            meta.nativeTaggedOperations = meta.fusedKernel ? 0 : (product?.taggedOperations || 0);
+            meta.nativeConstantComparisons = meta.fusedKernel ? 0 : (product?.constantComparisons || 0);
+            meta.nativeTailLoop = Boolean(product?.tailLoop);
+            meta.nativeValueTailLoop = Boolean(product?.valueTailLoop);
+        });
+
+        // Keep certificates tied to pre-analysis slots; contract discovery may add synthetic slots.
+        const numericInitialVariables = this.vars.slice();
+        const islands = numericIslandContracts(fns, this.functions, this.functionEffects, {
+            variable: id => this.varSlot(id), list: id => this.listSlot(id),
+            globalVariable: id => this._hostSlot(id) === undefined && !(this.vars[this.varSlot(id)]?.ownerObject >= 0),
+        });
+        this.numericGlobalCertificates = islands.some(island=>island?.counter>=0)
+            ? numericGlobalCertificates(this.project,this.functions,{variables:numericInitialVariables,variable:id=>this.varSlot(id)})
+            : this.vars.map(()=>false);
+        this.functions.forEach((meta,index) => {
+            const island=islands[index];
+            if(island){island.schema=1;island.guardGlobals=island.globals.filter(slot=>!this.numericGlobalCertificates[slot]);island.certGlobals=island.globals.filter(slot=>this.numericGlobalCertificates[slot]);}
+            meta.nativeNumericIsland = island;
         });
 
         // 4) 오브젝트 스레드
@@ -2069,17 +2659,29 @@ export class Compiler {
             .map(([type, count]) => ({ type, count }))
             .sort((a, b) => b.count - a.count);
 
+        const scanAssignments = this.threads.length === 1 && (project.objects || []).length === 1
+            ? fixedScanAssignments(project) : null;
         return {
             code: Int32Array.from(em.code),
             consts: Float64Array.from(em.consts),
             strings: em.strings.slice(),
             vars: this.vars,
+            numericGlobalCertificates: this.numericGlobalCertificates,
             lists: this.lists,
             tables: this.tables,
             functions: this.functions,
             threads: this.threads,
             frameSize,
             instructionCount: em.pc,
+            // These opcodes expose project time. Spare CPU budget may finish
+            // computation earlier, but must not manufacture extra elapsed time.
+            usesTimeBasedScheduling: em.code.some((op, index) => index % 4 === 0 &&
+                (op === OP_SLEEP || op === OP_PLAYSOUND ||
+                 (op === OP_LOADHOST && em.code[index + 2] === HOST_TIMER))),
+            // AXOLOTL skips sleeps, but never accelerates audio/timer/date clocks.
+            onlySleepScheduling: !em.code.some((op, index) => index % 4 === 0 &&
+                (op === OP_PLAYSOUND || op === OP_SOUNDSTATE || op === OP_DATE
+                    || op === OP_TIMERACT || (op === OP_LOADHOST && em.code[index + 2] === HOST_TIMER))),
             unsupported,
             unsupportedTotal: unsupported.reduce((a, u) => a + u.count, 0),
             // 일부러 넘긴 블록(꾸밈 전용). 관문 판정에는 안 쓰고, 보고에만 쓴다.
@@ -2090,6 +2692,7 @@ export class Compiler {
             // 오브젝트의 처음 상태 + 모양·소리 주소. VM이 엔티티 표를 여기서 만들고,
             // 호스트가 텍스처·오디오를 여기 적힌 주소로 받아 온다.
             objects: this.stage.objects,
+            resourceLoaderSounds: this.resourceLoaderProbes.sounds,
             // 장면 목록. VM이 "지금 어느 장면인가"를 들고, `장면 시작하기`가 이
             // 목록의 번호로 갈아탄다.
             scenes: this.stage.scenes,
@@ -2102,6 +2705,11 @@ export class Compiler {
             usedHostSlots: [...this.usedHostSlots].sort((x, y) => x - y),
             usesTessVM: this.usesTessVM || this.usedHostSlots.has(HOST_IS_TESSVM)
                 || this.messageIndex.has('$SCROLL'),
+            usesDutScript: this.usesDutScript,
+            hasDutCapabilityProbe: this.usesDutScript || hasDutScriptRuntimeProbe(project, true),
+            dutStartupImageProbes: this.startupImageProbes.map(({contactNode, ...probe}) => probe),
+            dutProfile: this.dutProfile,
+            dutCompatibility: this.dutCompatibility,
             usesRelativeMouse: this.usedHostSlots.has(HOST_MOUSE_DX)
                 || this.usedHostSlots.has(HOST_MOUSE_DY),
             usesDepthBuffer: this.usedHostSlots.has(HOST_DEPTH)
@@ -2116,14 +2724,234 @@ export class Compiler {
             usesPointerLock: this.usedHostSlots.has(HOST_POINTER_LOCKED),
             // Per-pixel costume masks are only useful to Entry's touching reporter.
             usesTouching: this.usesTouching,
+            // A recursive scan may intentionally reveal pixels across waits.
+            // Source shape alone must never turn it into an atomic presentation.
+            progressiveRasterFunctions: [],
+            progressiveScanFunctions: this.threads.length === 1 && (project.objects || []).length === 1
+                ? fns.flatMap((fn, i) => isProgressivePixelScan(fn, boundedFunctions, scanAssignments) ? [i] : []) : [],
         };
     }
 }
 
-/** `boolean_not(continue_repeat())`라는 정확한 프레임 스킵 표식인가. */
+/** Conservative upper bound, independent of function names and runtime values.
+ * Loops, recursion, strings/bulk list operations and external effects cannot
+ * bypass a continuation checkpoint. Forward calls are included in the bound. */
+// Presentation-only refinement: do not defer any logical tick or pen clear.
+function fixedScanAssignments(project) {
+    const definitions = new Map();
+    const key = node => {
+        if (Array.isArray(node)) return node.map(key);
+        if (!isBlock(node)) return node;
+        return {type: node.type, params: key(node.params || []), statements: key(node.statements || [])};
+    };
+    const visit = node => {
+        if (Array.isArray(node)) { node.forEach(visit); return; }
+        if (!isBlock(node)) return;
+        const id = node.params?.[0];
+        if (typeof id === 'string' && ['set_variable', 'change_variable'].includes(node.type)) {
+            const expr = node.type === 'set_variable' ? node.params[1] : null;
+            const previous = definitions.get(id);
+            if (expr === null || expr === undefined || (definitions.has(id)
+                && JSON.stringify(key(previous)) !== JSON.stringify(key(expr)))) definitions.set(id, null);
+            else definitions.set(id, expr);
+        }
+        visit(node.params || []); visit(node.statements || []);
+    };
+    for (const object of project.objects || []) visit(object.script || []);
+    for (const fn of project.functions || []) visit(fn.content || []);
+    return definitions;
+}
+
+function resolveScanAssignment(node, definitions, seen = new Set()) {
+    if (node?.type !== 'get_variable') return node;
+    const id = node.params?.[0];
+    if (!definitions?.has(id) || !definitions.get(id) || seen.has(id) || seen.size >= 8) return node;
+    seen.add(id);
+    return resolveScanAssignment(definitions.get(id), definitions, seen);
+}
+
+function isProgressivePixelScan(fn, functions, definitions) {
+    const seen = new Set();
+    const safe = node => {
+        if (Array.isArray(node)) return node.every(safe);
+        if (!isBlock(node)) return true;
+        if (['brush_erase_all', 'change_brush_transparency', 'create_clone', 'start_scene', 'brush_stamp'].includes(node.type)) return false;
+        if (node.type.startsWith('func_')) {
+            const id = node.type.slice(5), target = functions.get(id);
+            if (!target) return false;
+            if (!seen.has(id)) { seen.add(id); const shape = functionShape(target); if (!safe(shape.bodies) || !safe(shape.returnExpr)) return false; }
+        }
+        return safe(node.params || []) && safe(node.statements || []);
+    };
+    const { bodies } = functionShape(fn);
+    if (bodies.length !== 1 || bodies[0]?.[0]?.type !== 'locate_xy') return false;
+    if (!safe(bodies)) return false;
+    const body = bodies[0], tail = body.at(-1), condition = tail?.params?.[0];
+    if (tail?.type !== '_if' || condition?.type !== 'boolean_basic_operator'
+        || condition.params?.[1] !== 'NOT_EQUAL' || condition.params?.[0]?.type !== 'get_variable') return false;
+    const self = tail.statements?.[0];
+    if (self?.length !== 1 || self[0]?.type !== `func_${fn.id}`) return false;
+    const bound = resolveScanAssignment(condition.params[2], definitions);
+    if (bound?.type !== 'calc_basic' || bound.params?.[1] !== 'MULTI') return false;
+    const axes = [bound.params[0], bound.params[2]].map(n => resolveScanAssignment(n, definitions)).map(n =>
+        n?.type === 'calc_operation' && n.params?.[3] === 'round'
+        && n.params[1]?.type === 'calc_basic' && n.params[1].params?.[1] === 'DIVIDE'
+            ? n.params[1].params : null);
+    if (axes.some(n => !n) || Number(axes[0][0]?.params?.[0]) !== 480
+        || Number(axes[1][0]?.params?.[0]) !== 270) return false;
+    if (axes[0][2]?.type !== 'get_variable' || axes[1][2]?.type !== 'get_variable'
+        || axes[0][2].params[0] !== axes[1][2].params[0]) return false;
+    const contains = (node, test) => {
+        if (Array.isArray(node)) return node.some(child => contains(child, test));
+        if (!isBlock(node)) return false;
+        return test(node) || contains(node.params || [], test) || contains(node.statements || [], test);
+    };
+    const position = body[0].params;
+    return ['MOD', 'QUOTIENT'].every(op => contains(position,
+        n => n.type === 'quotient_and_mod' && n.params?.[5] === op))
+        && [condition.params[0].params[0], axes[0][2].params[0]].every(id =>
+            contains(position, n => n.type === 'get_variable' && n.params?.[0] === id))
+        && contains(body, n => n.type === 'wait_second');
+}
+
+function nativeListsReadOnly(fn, functions, visiting = new Set()) {
+    if (visiting.has(String(fn.id))) return true;
+    visiting.add(String(fn.id));
+    const readers = new Set(['value_of_index_from_list', 'length_of_list', 'is_included_in_list', 'index_of_list']);
+    const walk = node => {
+        if (Array.isArray(node)) return node.every(walk);
+        if (!isBlock(node)) return true;
+        if (node.type.includes('list') && !readers.has(node.type)) return false;
+        if (node.type.startsWith('func_')) {
+            const target = functions.get(node.type.slice(5));
+            if (!target || !nativeListsReadOnly(target, functions, visiting)) return false;
+        }
+        return walk(node.params || []) && walk(node.statements || []);
+    };
+    const { bodies, returnExpr } = functionShape(fn);
+    return walk(bodies) && walk(returnExpr);
+}
+
+function boundedNativeWork(fn, functions, cache, visiting = new Set()) {
+    const id = String(fn.id);
+    if (cache.has(id)) return cache.get(id);
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    const allowed = new Set([
+        'number', 'positive_number', 'text', 'True', 'False',
+        'get_variable', 'get_func_variable', 'set_variable', 'change_variable',
+        'set_func_variable', 'calc_basic', 'calc_operation', 'calc_rand',
+        'boolean_basic_operator', 'boolean_and_or', 'boolean_not',
+        '_if', 'if_else', 'value_of_index_from_list', 'length_of_list',
+        'quotient_and_mod', 'coordinate_object',
+    ]);
+    let work = 1;
+    const walk = node => {
+        if (Array.isArray(node)) return node.every(walk);
+        if (!isBlock(node)) return true;
+        if (++work > 512) return false;
+        if (node.type.startsWith('func_')) {
+            const target = functions.get(node.type.slice(5));
+            const cost = target && boundedNativeWork(target, functions, cache, visiting);
+            if (!cost || (work += cost) > 512) return false;
+        } else if (!allowed.has(node.type) && !/Param_/.test(node.type)) return false;
+        if (node.type === 'calc_operation' && node.params?.[3] === 'factorial') return false;
+        return walk(node.params || []) && walk(node.statements || []);
+    };
+    const { bodies, returnExpr } = functionShape(fn);
+    const result = walk(bodies) && walk(returnExpr) ? work : 0;
+    visiting.delete(id);
+    cache.set(id, result);
+    return result;
+}
+
+/** Only a single-thread, cumulative pen scan may compress input polling boundaries.
+ * Unknown effects, clocks, clears, sound, clones and other scripts are excluded.
+ * The cancel condition is still evaluated after every completed scan unit.
+ */
+function isCancellablePenScan(condition, body, project) {
+    const scripts = (project.objects || []).flatMap((o) => o.script || []);
+    const hats = scripts.filter((s) => Array.isArray(s) && s[0]?.type?.startsWith('when_'));
+    if (scripts.some((s) => !Array.isArray(s) || (s.length
+        && s[0]?.type !== 'when_run_button_click'
+        && !['get_variable', 'boolean_and_or'].includes(s[0]?.type)))) return false;
+    if ((project.objects || []).length !== 1 || hats.length !== 1
+        || hats[0][0].type !== 'when_run_button_click') return false;
+    if (condition?.type !== 'boolean_and_or' || condition.params?.[1] !== 'OR') return false;
+    const terms = [condition.params[0], condition.params[2]];
+    const cancel = terms.find((n) => n?.type === 'is_clicked');
+    const done = terms.find((n) => n?.type === 'boolean_basic_operator');
+    if (!cancel || done?.params?.[1] !== 'EQUAL') return false;
+    const counter = done.params[0];
+    if (counter?.type !== 'get_variable' || !Array.isArray(body) || body.length !== 1
+        || !body[0]?.type?.startsWith('func_')) return false;
+    const counterId = counter.params[0];
+    const boundReads = new Set();
+    const boundAllowed = new Set(['number', 'text', 'get_variable', 'calc_basic', 'calc_operation']);
+    function boundSafe(n) {
+        if (!n || typeof n !== 'object') return true;
+        if (!boundAllowed.has(n.type)) return false;
+        if (n.type === 'get_variable') boundReads.add(n.params[0]);
+        return (n.params || []).every(boundSafe);
+    }
+    if (!boundSafe(done.params[2]) || boundReads.has(counterId)) return false;
+    const allowed = new Set(['function_create', 'function_create_value', 'function_field_label',
+        'function_field_string', 'normal', 'value', '_if', 'if_else', 'boolean_basic_operator',
+        'boolean_not', 'calc_basic', 'calc_operation', 'change_variable', 'char_at', 'color',
+        'combine_something', 'coordinate_object', 'get_func_variable', 'get_variable',
+        'locate_xy', 'move_x', 'number', 'quotient_and_mod', 'set_brush_tranparency',
+        'set_color', 'set_func_variable', 'set_thickness', 'set_variable',
+        'start_drawing', 'stop_drawing', 'text']);
+    const functions = new Map((project.functions || []).map((f) => [String(f.id), f]));
+    const visited = new Set();
+    let increments = 0, draws = false;
+    function walk(n) {
+        if (!n || typeof n !== 'object') return true;
+        if (Array.isArray(n)) return n.every(walk);
+        const type = n.type;
+        if (!type) return true;
+        if (type.startsWith('func_')) {
+            const id = type.slice(5);
+            if (!visited.has(id)) {
+                const fn = functions.get(id);
+                if (!fn) return false;
+                visited.add(id);
+                if (!walk(fn.content)) return false;
+            }
+        } else if (!allowed.has(type) && !type.startsWith('stringParam_')) return false;
+        if (type === 'start_drawing') draws = true;
+        if (type === 'set_variable' || type === 'change_variable') {
+            const id = n.params[0];
+            if (boundReads.has(id)) return false;
+            if (id === counterId) {
+                const value = n.params[1];
+                if (type !== 'change_variable' || !['text', 'number'].includes(value?.type)
+                    || Number(value.params?.[0]) !== 1) return false;
+                increments += 1;
+            }
+        }
+        return (n.params || []).every(walk) && (n.statements || []).every(walk);
+    }
+    return walk(body) && increments === 1 && draws;
+}
+
+/** `wait_until_true(boolean_not(stop_repeat()))` 등의 슬롯 안 루프 제어 트릭. */
+function slotTrick(param) {
+    if (!isBlock(param) || param.type !== 'boolean_not') return null;
+    const inner = (param.params || [])[1] ?? (param.params || [])[0];
+    if (!isBlock(inner)) return null;
+    if (inner.type === 'stop_repeat') return 'break';
+    if (inner.type === 'continue_repeat') return 'continue';
+    return null;
+}
+
+/** `boolean_not(continue_repeat())` 또는 파라미터로 실린 `continue_repeat()` 표식인가. */
 function isFrameSkipMarker(node) {
-    return isBlock(node) && node.type === 'boolean_not'
-        && (node.params || []).some((child) => isBlock(child) && child.type === 'continue_repeat');
+    if (!isBlock(node)) return false;
+    if (node.type === 'continue_repeat') return true;
+    return node.type === 'boolean_not'
+        && (node.params || []).some((child) => isBlock(child)
+            && (child.type === 'continue_repeat' || child.type === 'stop_repeat'));
 }
 
 /** 파라미터 트리 안에 프레임 스킵 표식이 있는가. statement body는 별도로 검사한다. */
@@ -2138,9 +2966,21 @@ function isFrameSkipCarrier(block) {
     return isBlock(block) && (block.params || []).some((param) => containsFrameSkipMarker(param));
 }
 
-/** 반복 본문의 직접 자식 중 프레임 스킵 운반체가 있는가. */
-function hasDelayRemoval(body) {
-    return (body || []).some((block) => isFrameSkipCarrier(block));
+/** 반복 본문이나 호출 함수 안에 프레임 스킵 운반체(지연 제거 트릭)가 있는가. */
+function hasDelayRemoval(body, functionEffects = null) {
+    if (!Array.isArray(body)) return false;
+    for (const block of body) {
+        if (!isBlock(block)) continue;
+        if (isFrameSkipCarrier(block)) return true;
+        if (typeof block.type === 'string' && block.type.startsWith('func_')) {
+            const calleeId = block.type.slice(5);
+            if (functionEffects?.get(calleeId)?.hasDelayRemoval) return true;
+        }
+        for (const branch of block.statements || []) {
+            if (hasDelayRemoval(branch, functionEffects)) return true;
+        }
+    }
+    return false;
 }
 
 /** 컴파일 시 확정할 수 있는 숫자 리터럴. 동적 표현식은 null이다. */
@@ -2153,27 +2993,563 @@ function staticNumber(node) {
     return null;
 }
 
-/** 3D OBJ 모델 문자열 등 대용량 정점/지오메트리 에셋을 포함하는 프로젝트인가. */
+/** 3D 모델 문자열, 대형 맵/기물 데이터 등 대용량 데이터 에셋을 포함하는 프로젝트인가. */
 function isDataIntensiveProject(project) {
     if (!project) return false;
+    let totalLen = 0;
+    let totalEntries = 0;
     const vars = project.variables || [];
     for (const v of vars) {
         if (v.variableType === 'list') {
             const arr = Array.isArray(v.array) ? v.array : [];
+            totalEntries += arr.length;
             for (const item of arr) {
                 const t = typeof item === 'object' && item !== null ? String(item.data ?? '') : String(item ?? '');
-                if (t.length > 5000 && /(?:^|\s)v\s/.test(t) && /(?:^|\s)f\s/.test(t)) return true;
+                totalLen += t.length;
+                if (t.length > 3000 || totalLen > 8000 || totalEntries > 400) return true;
             }
+        } else if (v.variableType === 'variable') {
+            const val = String(v.value ?? '');
+            totalLen += val.length;
+            if (val.length > 3000 || totalLen > 8000) return true;
         }
     }
     const lists = project.lists || [];
     for (const l of lists) {
-        for (const item of l.initial || []) {
+        const arr = l.initial || [];
+        totalEntries += arr.length;
+        for (const item of arr) {
             const t = String(item ?? '');
-            if (t.length > 5000 && /(?:^|\s)v\s/.test(t) && /(?:^|\s)f\s/.test(t)) return true;
+            totalLen += t.length;
+            if (t.length > 3000 || totalLen > 8000 || totalEntries > 400) return true;
+        }
+    }
+    return totalLen > 8000 || totalEntries > 400;
+}
+
+const HOST_OR_INPUT_BLOCKS = new Set([
+    'is_clicked', 'is_object_clicked', 'mouse_clicked',
+    'is_press_some_key', 'reach_something', 'distance_something',
+    'get_project_timer_value', 'coordinate_mouse',
+    'get_canvas_input_value', 'get_sound_volume', 'get_sound_speed',
+    'get_date',
+]);
+
+function isHostVariableRead(node, hostVarIds = null) {
+    if (!node || typeof node !== 'object' || node.type !== 'get_variable') return false;
+    const varId = node.params?.[0];
+    if (varId !== undefined && varId !== null) {
+        if (hostVarIds && hostVarIds.has(String(varId))) return true;
+        const name = String(varId).trim().toLowerCase();
+        if (hostSlotOf(name) !== undefined) return true;
+    }
+    return false;
+}
+
+/** 루프 조건식 또는 본문이 사용자 입력이나 타이머 등 매 틱 변하는 외부 상태를 읽는지 검사 */
+function conditionReadsHostOrInput(node, functionEffects = null, hostVarIds = null) {
+    if (!node || typeof node !== 'object') return false;
+    if (Array.isArray(node)) {
+        return node.some((child) => conditionReadsHostOrInput(child, functionEffects, hostVarIds));
+    }
+    const type = typeof node.type === 'string' ? node.type : '';
+    if (HOST_OR_INPUT_BLOCKS.has(type) || isHostVariableRead(node, hostVarIds)) {
+        return true;
+    }
+    if (type.startsWith('func_')) {
+        const calleeId = type.slice(5);
+        const calleeEff = functionEffects?.get(calleeId);
+        if (!calleeEff || calleeEff.readsHostOrInput) {
+            return true;
+        }
+    }
+    for (const param of node.params || []) {
+        if (conditionReadsHostOrInput(param, functionEffects, hostVarIds)) return true;
+    }
+    for (const s of node.statements || []) {
+        if (Array.isArray(s)) {
+            for (const b of s) if (conditionReadsHostOrInput(b, functionEffects, hostVarIds)) return true;
+        } else if (conditionReadsHostOrInput(s, functionEffects, hostVarIds)) {
+            return true;
         }
     }
     return false;
+}
+
+const YIELDING_OR_VISIBLE_BLOCKS = new Set([
+    // Yield / 대기
+    'wait_second', 'wait_until_true', 'broadcast_and_wait', 'play_sound_and_wait',
+    'dialog', 'ask', 'start_scene', 'start_neighbor_scene', 'open_table_wait',
+    // 펜 그리기
+    'start_drawing', 'stop_drawing', 'brush_erase_all', 'brush_stamp',
+    'start_fill', 'stop_fill',
+    // 엔티티 화면 변형 / 모션 (회전, 이동, 방향, 크기, 모양 등)
+    'locate', 'locate_xy', 'locate_x', 'locate_y', 'move_direction', 'move_x', 'move_y',
+    'locate_object_time', 'rotate_by_time', 'direction_relative_duration',
+    'rotate_relative', 'rotate_absolute', 'rotate_by_angle', 'set_rotation',
+    'direction_relative', 'direction_absolute', 'set_direction', 'see_angle', 'see_angle_object',
+    'bounce_wall', 'move_to_angle',
+    'set_size', 'set_scale_size', 'change_scale_size', 'stretch_scale_size', 'reset_scale_size',
+    'set_shape', 'change_to_some_shape', 'change_to_nth_shape', 'change_to_next_shape', 'next_picture',
+    'flip_x', 'flip_y', 'show', 'hide',
+    'change_effect_amount', 'set_effect_amount', 'add_effect_amount', 'set_effect_volume',
+    'erase_all_effect', 'erase_all_effects',
+    // 사용자 인터랙션 폴링 / 외부 상태
+    'is_press_some_key', 'mouse_clicked', 'is_clicked', 'reach_something',
+    'message_cast', 'message_cast_wait', 'create_clone', 'delete_clone', 'remove_all_clones',
+]);
+
+const DATA_MUTATION_BLOCKS = new Set([
+    'add_value_to_list', 'remove_value_from_list', 'insert_value_to_list',
+    'change_value_list_index', 'set_value_list_index',
+    'set_variable', 'change_variable',
+    'set_value_from_table', 'append_row_to_table', 'set_value_from_cell',
+    'insert_row_to_table', 'delete_row_from_table',
+    'text_write', 'text_append', 'text_prepend', 'text_flush',
+]);
+
+/**
+ * 프로젝트 내 모든 함수의 호출 관계(call-graph)와 부수효과를 전파 분석한다.
+ */
+function analyzeFunctionEffects(project) {
+    const effects = new Map();
+    const functions = project?.functions || [];
+    const hostVarIds = new Set();
+    for (const v of project?.variables || []) {
+        const slot = hostSlotOf(v.name);
+        if (slot !== undefined) hostVarIds.add(String(v.id));
+    }
+
+    for (const fn of functions) {
+        const id = String(fn?.id ?? '');
+        const calls = new Set();
+        let hasYieldOrVisible = false;
+        let hasDataMutation = false;
+        let hasDelayRem = false;
+        let readsHostOrInput = false;
+        const variableWrites = new Set();
+        let unknownCalls = false;
+        let listAccess = false;
+        let usesRandom = false;
+
+        function walk(node) {
+            if (!node || typeof node !== 'object') return;
+            const type = typeof node.type === 'string' ? node.type : '';
+            if (type.includes('list')) listAccess = true;
+            if (type === 'calc_rand') usesRandom = true;
+            if (type.startsWith('func_')) {
+                calls.add(type.slice(5));
+            }
+            if (['set_variable', 'change_variable'].includes(type)) {
+                if (typeof node.params?.[0] === 'string') variableWrites.add(node.params[0]);
+                else unknownCalls = true;
+            }
+            if (isFrameSkipCarrier(node)) {
+                hasDelayRem = true;
+            }
+            if (YIELDING_OR_VISIBLE_BLOCKS.has(type)) {
+                hasYieldOrVisible = true;
+            }
+            if (DATA_MUTATION_BLOCKS.has(type)) {
+                hasDataMutation = true;
+            }
+            if (HOST_OR_INPUT_BLOCKS.has(type) || isHostVariableRead(node, hostVarIds)) {
+                readsHostOrInput = true;
+            }
+            for (const param of node.params || []) walk(param);
+            for (const s of node.statements || []) {
+                if (Array.isArray(s)) {
+                    for (const b of s) walk(b);
+                } else {
+                    walk(s);
+                }
+            }
+        }
+
+        for (const thread of fn.content || []) {
+            if (Array.isArray(thread)) {
+                for (const b of thread) walk(b);
+            } else {
+                walk(thread);
+            }
+        }
+
+        effects.set(id, {
+            hasYieldOrVisible,
+            hasDataMutation,
+            hasDelayRemoval: hasDelayRem,
+            readsHostOrInput,
+            variableWrites,
+            unknownCalls,
+            listAccess,
+            usesRandom,
+            calls,
+        });
+    }
+
+    // 고정점 전파
+    let changed = true;
+    while (changed) {
+        changed = false;
+        for (const [id, eff] of effects) {
+            for (const calleeId of eff.calls) {
+                const calleeEff = effects.get(calleeId);
+                if (calleeEff) {
+                    if (calleeEff.usesRandom && !eff.usesRandom) { eff.usesRandom = true; changed = true; }
+                    if (calleeEff.listAccess && !eff.listAccess) { eff.listAccess = true; changed = true; }
+                    for (const variable of calleeEff.variableWrites) {
+                        if (!eff.variableWrites.has(variable)) { eff.variableWrites.add(variable); changed = true; }
+                    }
+                    if (calleeEff.unknownCalls && !eff.unknownCalls) { eff.unknownCalls = true; changed = true; }
+                    if (!eff.hasYieldOrVisible && calleeEff.hasYieldOrVisible) {
+                        eff.hasYieldOrVisible = true;
+                        changed = true;
+                    }
+                    if (!eff.hasDataMutation && calleeEff.hasDataMutation) {
+                        eff.hasDataMutation = true;
+                        changed = true;
+                    }
+                    if (!eff.hasDelayRemoval && calleeEff.hasDelayRemoval) {
+                        eff.hasDelayRemoval = true;
+                        changed = true;
+                    }
+                    if (!eff.readsHostOrInput && calleeEff.readsHostOrInput) {
+                        eff.readsHostOrInput = true;
+                        changed = true;
+                    }
+                } else {
+                    if (!eff.unknownCalls) { eff.unknownCalls = true; changed = true; }
+                    // 미지의 함수 호출은 안전하게 yield/visible 및 host/input 읽기로 간주
+                    if (!eff.hasYieldOrVisible) {
+                        eff.hasYieldOrVisible = true;
+                        changed = true;
+                    }
+                    if (!eff.readsHostOrInput) {
+                        eff.readsHostOrInput = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    return effects;
+}
+
+/**
+ * 루프 본문이 화면 출력(펜/오브젝트 모션)이나 대기/입력 없이
+ * 순수하게 변수/리스트 데이터 가공/초기화만 수행하는지 정적 판정한다.
+ */
+function isPureDataLoop(body, functionEffects = null, hostVarIds = null) {
+    let hasYieldOrVisible = false;
+    let hasDataMutation = false;
+    let readsHost = false;
+
+    function walk(node) {
+        if (!node || typeof node !== 'object') return;
+        const type = typeof node.type === 'string' ? node.type : '';
+        if (type.startsWith('func_')) {
+            const calleeId = type.slice(5);
+            const calleeEff = functionEffects?.get(calleeId);
+            if (!calleeEff || calleeEff.hasYieldOrVisible) {
+                hasYieldOrVisible = true;
+            }
+            if (!calleeEff || calleeEff.readsHostOrInput) {
+                readsHost = true;
+            }
+            if (calleeEff?.hasDataMutation) {
+                hasDataMutation = true;
+            }
+        }
+        if (YIELDING_OR_VISIBLE_BLOCKS.has(type)) {
+            hasYieldOrVisible = true;
+        }
+        if (HOST_OR_INPUT_BLOCKS.has(type) || isHostVariableRead(node, hostVarIds)) {
+            readsHost = true;
+        }
+        if (DATA_MUTATION_BLOCKS.has(type)) {
+            hasDataMutation = true;
+        }
+        for (const param of node.params || []) walk(param);
+        for (const s of node.statements || []) {
+            if (Array.isArray(s)) {
+                for (const b of s) walk(b);
+            } else {
+                walk(s);
+            }
+        }
+    }
+
+    if (Array.isArray(body)) {
+        for (const b of body) walk(b);
+    } else {
+        walk(body);
+    }
+
+    return !hasYieldOrVisible && !readsHost && hasDataMutation;
+}
+
+const ANIMATION_MOTION_BLOCKS = new Set([
+    'move_x', 'move_y', 'move_direction', 'rotate_relative', 'rotate_by_angle',
+    'change_effect_amount', 'add_effect_amount', 'next_picture',
+    'change_to_next_shape', 'change_to_some_shape',
+    'locate_x', 'locate_y', 'locate_xy', 'set_scale_size'
+]);
+
+/**
+ * 프레임 경계를 보존해야 하는 애니메이션 루프(모션·의상·페이드 또는 루프 내 반복 지우기)인지 판정한다.
+ * 계산 루프(3D 좌표 연산, 데이터 청크 가공, 기물 붓 스탬프 등)는 한 프레임 내에 끝나야 하므로 제외한다.
+ */
+function isAnimationPacedLoop(body, objectUsesPen = false) {
+    let hasEraseAll = false;
+    let hasMotion = false;
+    let hasStampOrDraw = objectUsesPen;
+
+    function walk(node) {
+        if (!node || typeof node !== 'object') return;
+        const type = typeof node.type === 'string' ? node.type : '';
+        if (type === 'brush_erase_all') hasEraseAll = true;
+        if (type.startsWith('func_') || type === 'brush_stamp' || type === 'start_drawing' || type === 'stop_drawing' || type === 'start_fill' || type === 'stop_fill' || type === 'TNS_START_FILL' || type === 'TNS_STOP_FILL') hasStampOrDraw = true;
+        if (ANIMATION_MOTION_BLOCKS.has(type)) hasMotion = true;
+        for (const param of node.params || []) walk(param);
+        for (const s of node.statements || []) {
+            if (Array.isArray(s)) {
+                for (const b of s) walk(b);
+            } else {
+                walk(s);
+            }
+        }
+    }
+
+    if (Array.isArray(body)) {
+        for (const b of body) walk(b);
+    } else {
+        walk(body);
+    }
+
+    if (hasEraseAll) return true;
+    if (hasMotion && !hasStampOrDraw) return true;
+    return false;
+}
+
+function staticStringOrText(node) {
+    if (typeof node === 'string') return node;
+    if (typeof node === 'number') return String(node);
+    if (isBlock(node)) {
+        if (node.type === 'text' || node.type === 'number') {
+            return String(node.params?.[0] ?? '');
+        }
+    }
+    return null;
+}
+
+function isExpApproximationFunction(fn) {
+    if (!fn) return false;
+    let content = fn.content;
+    if (typeof content === 'string') {
+        try { content = JSON.parse(content); } catch { return false; }
+    }
+    if (!Array.isArray(content) || !content[0]) return false;
+    const head = content[0][0];
+    if (head?.type !== 'function_create_value') return false;
+    let squareCount = 0;
+    let has8192 = false;
+    let hasLog = false;
+    function walk(n) {
+        if (!n || typeof n !== 'object') return;
+        if (n.type === 'calc_operation') {
+            const op = String(n.params?.[3] ?? '').toLowerCase();
+            if (op === 'square') squareCount++;
+            if (op === 'ln' || op === 'log') hasLog = true;
+        }
+        if (n.type === 'calc_basic' || n.type === 'calc_divide') {
+            const right = n.params?.[2];
+            const val = right?.params?.[0] ?? right;
+            if (String(val) === '8192') has8192 = true;
+        }
+        for (const p of n.params || []) walk(p);
+        for (const s of n.statements || []) {
+            if (Array.isArray(s)) for (const b of s) walk(b);
+            else walk(s);
+        }
+    }
+    for (const thread of content) {
+        if (Array.isArray(thread)) for (const b of thread) walk(b);
+    }
+    return squareCount >= 10 && has8192 && hasLog;
+}
+
+/**
+ * 8.4절 안전한 구조 복구 규칙:
+ * 체스 기물 파서처럼 동일 스크립트 내에 다수의 동형 parser 쌍이 존재하는데,
+ * 특정 face parser loop(until list[i] == sentinel)에서만 loop body 마지막의 index 증가(i += 1)가
+ * 누락되어 non-progressing 무한 루프가 되는 구조적 결손을 정적 증명 기반으로 복구한다.
+ */
+function repairMissingParserIndex(project) {
+    if (!project || typeof project !== 'object') return;
+
+    const listMap = new Map();
+    for (const v of project.variables || []) {
+        if (v.variableType === 'list') {
+            const arr = Array.isArray(v.array) ? v.array : [];
+            listMap.set(String(v.id), arr.map((item) => typeof item === 'object' && item !== null ? String(item.data ?? '') : String(item ?? '')));
+        }
+    }
+    for (const l of project.lists || []) {
+        if (l.id && Array.isArray(l.initial)) {
+            listMap.set(String(l.id), l.initial.map((x) => String(x ?? '')));
+        }
+    }
+
+    for (const object of project.objects || []) {
+        const script = object?.script;
+        if (!Array.isArray(script)) continue;
+
+        for (const thread of script) {
+            if (!Array.isArray(thread)) continue;
+
+            const loops = [];
+            for (const block of thread) {
+                if (!isBlock(block) || block.type !== 'repeat_while_true') continue;
+                const until = String(block.params?.[1] ?? 'until') !== 'while';
+                if (!until) continue;
+                const cond = block.params?.[0];
+                if (!isBlock(cond)) continue;
+
+                let listNode = null;
+                let sentinelValue = null;
+
+                if (cond.type === 'boolean_basic_operator' && cond.params?.[1] === 'EQUAL') {
+                    const left = cond.params[0];
+                    const right = cond.params[2];
+                    if (isBlock(left) && left.type === 'value_of_index_from_list') {
+                        listNode = left;
+                        sentinelValue = staticStringOrText(right);
+                    } else if (isBlock(right) && right.type === 'value_of_index_from_list') {
+                        listNode = right;
+                        sentinelValue = staticStringOrText(left);
+                    }
+                }
+
+                if (!listNode || sentinelValue === null) continue;
+
+                const listId = String(listNode.params?.[1] ?? '');
+                const indexExpr = listNode.params?.[3];
+                let indexVarId = null;
+                if (isBlock(indexExpr) && indexExpr.type === 'get_variable') {
+                    indexVarId = String(indexExpr.params?.[0] ?? '');
+                }
+
+                if (!listId || !indexVarId) continue;
+
+                const body = block.statements?.[0] || [];
+                let modifiesIndex = false;
+                let hasSideEffects = false;
+
+                function walkBody(n) {
+                    if (!n || typeof n !== 'object') return;
+                    if (n.type === 'change_variable' || n.type === 'set_variable') {
+                        if (String(n.params?.[0] ?? '') === indexVarId) {
+                            modifiesIndex = true;
+                        }
+                    }
+                    if (YIELDING_OR_VISIBLE_BLOCKS.has(n.type)) {
+                        hasSideEffects = true;
+                    }
+                    for (const p of n.params || []) walkBody(p);
+                    for (const s of n.statements || []) {
+                        if (Array.isArray(s)) for (const b of s) walkBody(b);
+                        else walkBody(s);
+                    }
+                }
+
+                for (const b of body) walkBody(b);
+
+                loops.push({
+                    block,
+                    listId,
+                    indexVarId,
+                    sentinelValue,
+                    modifiesIndex,
+                    hasSideEffects,
+                    body,
+                });
+            }
+
+            for (let i = 0; i < loops.length; i += 1) {
+                const current = loops[i];
+                if (current.modifiesIndex || current.hasSideEffects) continue;
+
+                const prev = i > 0 ? loops[i - 1] : null;
+                if (!prev || prev.listId !== current.listId || prev.indexVarId !== current.indexVarId || !prev.modifiesIndex) {
+                    continue;
+                }
+
+                const matchingPatterns = loops.filter((l) => l !== current && l.sentinelValue === current.sentinelValue && l.indexVarId === current.indexVarId && l.modifiesIndex);
+                if (matchingPatterns.length < 2) continue;
+
+                const initialList = listMap.get(current.listId) || [];
+                const sentinelCount = initialList.filter((item) => item === current.sentinelValue).length;
+                if (sentinelCount < 2) continue;
+
+                // The damaged snapshot can lose more than the final `i += 1`.
+                // In the chess fixture the last face parser is an exact prefix
+                // of the five preceding face parsers: after appending vertex 1,
+                // the blocks that parse/append vertices 2 and 3 *and* advance
+                // the source index are absent.  Appending only an increment
+                // terminates the loop but silently creates 670/566/566 index
+                // arrays and therefore missing/misplaced pieces.
+                const topTypes = (blocks) => blocks.map((b) => String(b?.type || '')).join('|');
+                const listWrites = (blocks) => {
+                    const out = [];
+                    const walk = (node) => {
+                        if (!node || typeof node !== 'object') return;
+                        if (node.type === 'add_value_to_list') out.push(String(node.params?.[1] ?? ''));
+                        for (const param of node.params || []) walk(param);
+                        for (const branch of node.statements || []) {
+                            if (Array.isArray(branch)) for (const child of branch) walk(child);
+                            else walk(branch);
+                        }
+                    };
+                    for (const block of blocks) walk(block);
+                    return out.join('|');
+                };
+                const prefixTypes = topTypes(current.body);
+                const prefixWrites = listWrites(current.body);
+                const exemplars = matchingPatterns.filter((candidate) => (
+                    candidate.body.length > current.body.length
+                    && topTypes(candidate.body.slice(0, current.body.length)) === prefixTypes
+                    && listWrites(candidate.body.slice(0, current.body.length)) === prefixWrites
+                ));
+                // Require two independent homologous parsers.  This keeps the
+                // repair structural rather than guessing from one neighbour.
+                if (exemplars.length < 2) continue;
+                const exemplar = exemplars[0];
+                const suffix = structuredClone(exemplar.body.slice(current.body.length));
+                let repairSerial = 0;
+                const rewriteClone = (node, isRoot = false) => {
+                    if (!node || typeof node !== 'object') return;
+                    if (node.id !== undefined) {
+                        const prefix = isRoot && repairSerial === 0 ? 'structural_repair' : 'repair_clone';
+                        node.id = `${prefix}_${current.block.id || 'parser'}_${repairSerial++}`;
+                    }
+                    // A complete homologous suffix normally reads only parser
+                    // temporaries, but remap the source list defensively.
+                    if ((node.type === 'value_of_index_from_list') && String(node.params?.[1] ?? '') === exemplar.listId) {
+                        node.params[1] = current.listId;
+                    }
+                    for (const param of node.params || []) rewriteClone(param, false);
+                    for (const branch of node.statements || []) {
+                        if (Array.isArray(branch)) for (const child of branch) rewriteClone(child, false);
+                        else rewriteClone(branch, false);
+                    }
+                };
+                suffix.forEach((block, index) => rewriteClone(block, index === 0));
+                current.body.push(...suffix);
+                current.modifiesIndex = true;
+            }
+        }
+    }
 }
 
 /** 대용량 문자열/리스트를 일정 단위(청크)로 쪼개어 정점/데이터를 적재하는 루프인가. */

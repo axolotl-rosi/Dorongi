@@ -21,7 +21,7 @@ import {
     OP_CONCAT, OP_LT, OP_GT, OP_EQ, OP_NE, OP_LE, OP_GE, OP_AND, OP_OR, OP_NOT,
     OP_LISTGET, OP_LISTGET_L, OP_LISTLEN, OP_INLIST,
     OP_CHARAT, OP_STRLEN, OP_STRIDX, OP_SUBSTR, OP_REPLACE, OP_STRCASE,
-    OP_STRREV, OP_STRCOUNT, OP_ISTYPE,
+    OP_STRREV, OP_STRCOUNT, OP_ISTYPE, OP_BOOLSTR,
     OP_SUB_LL, OP_MUL_LL, OP_DIV_LL, OP_MOD_LL, OP_QUOT_LL,
     OP_LT_LL, OP_GT_LL, OP_LE_LL, OP_GE_LL,
     OP_JMP, OP_JZ, OP_JNZ, OP_RET,
@@ -34,7 +34,7 @@ const SUPPORTED = new Set([
     OP_CONCAT, OP_LT, OP_GT, OP_EQ, OP_NE, OP_LE, OP_GE, OP_AND, OP_OR, OP_NOT,
     OP_LISTGET, OP_LISTGET_L, OP_LISTLEN, OP_INLIST,
     OP_CHARAT, OP_STRLEN, OP_STRIDX, OP_SUBSTR, OP_REPLACE, OP_STRCASE,
-    OP_STRREV, OP_STRCOUNT, OP_ISTYPE,
+    OP_STRREV, OP_STRCOUNT, OP_ISTYPE, OP_BOOLSTR,
     OP_SUB_LL, OP_MUL_LL, OP_DIV_LL, OP_MOD_LL, OP_QUOT_LL,
     OP_LT_LL, OP_GT_LL, OP_LE_LL, OP_GE_LL,
     OP_JMP, OP_JZ, OP_JNZ, OP_RET,
@@ -73,7 +73,7 @@ function instructionSource(op, a, b, c, consts, strings) {
         case OP_NOT: return `${x}=v._nativeNumValue(${y})===0?1:0;`;
         case OP_LISTGET: return `${x}=v._nativeListGet(${b},${z});`;
         case OP_LISTGET_L: return `${x}=v._nativeListGet(${b},${z}||0);`;
-        case OP_LISTLEN: return `${x}=v.lists[${b}].length;`;
+        case OP_LISTLEN: return `${x}=v._listAt(${b}).length;`;
         case OP_INLIST: return `${x}=v._nativeInList(${b},${z});`;
         case OP_CHARAT: return `${x}=v._nativeCharAt(${y},${z});`;
         case OP_STRLEN: return `${x}=String(${y}??'').length;`;
@@ -88,6 +88,7 @@ function instructionSource(op, a, b, c, consts, strings) {
         case OP_STRREV: return `${x}=String(${y}??'').split('').reverse().join('');`;
         case OP_STRCOUNT: return `${x}=v._nativeStringCount(${y},${z});`;
         case OP_ISTYPE: return `${x}=v._nativeIsType(${y},${c});`;
+        case OP_BOOLSTR: return `${x}=v._nativeBoolStr(${y});`;
         case OP_SUB_LL: return `${x}=v._nativeNumValue(${y}||0)-v._nativeNumValue(${z}||0);`;
         case OP_MUL_LL: return `${x}=v._nativeNumValue(${y}||0)*v._nativeNumValue(${z}||0);`;
         case OP_DIV_LL: return `${x}=v._nativeDiv(${y}||0,${z}||0);`;

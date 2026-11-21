@@ -151,6 +151,56 @@ void main() {
 }
 `;
 
+export const PAINT_CANVAS = Object.freeze({ width: 960, height: 540 });
+// A one-pixel mismatch can mean an SVG boundary stroke was clipped during
+// export. The PNG twin is Entry's finalized raster in that case.
+export const SIZE_SLACK = 0.01;
+export const SVG_PEEK = 4096;
+
+/**
+ * SVG 마크업 앞부분에서 너비/높이 또는 viewBox를 추출한다.
+ * @param {string} head
+ * @returns {{width:number, height:number}|null}
+ */
+export function svgSize(head) {
+    if (typeof head !== 'string' || !head) return null;
+    const width = /\swidth\s*=\s*["']([\d.]+)/i.exec(head);
+    const height = /\sheight\s*=\s*["']([\d.]+)/i.exec(head);
+    if (width && height) {
+        return { width: Number(width[1]), height: Number(height[1]) };
+    }
+    const box = /\sviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(head);
+    return box ? { width: Number(box[1]), height: Number(box[2]) } : null;
+}
+
+/**
+ * 엔트리 SVG 모양이 쌍(twin)으로 제공되는 래스터(PNG)보다 나은지 판정한다.
+ * 1) 작품이 그리는 크기(dimension)와 SVG 고유 크기의 오차가 1px(SIZE_SLACK) 이하
+ * 2) 캔버스(960×540)를 초과하지 않음
+ * 3) 내부에 래스터 이미지(<image>)나 웹폰트를 타는 <text>가 없음
+ *
+ * 위 조건을 만족하지 못하면 편집기 저장 시 재프레이밍되어 테두리가 잘렸거나
+ * 번진 그림이므로 안전한 PNG 쌍을 선택한다.
+ *
+ * @param {{width:number, height:number}} picture
+ * @param {string} svgText
+ * @returns {boolean}
+ */
+export function vectorIsBetter(picture, svgText) {
+    if (!svgText || typeof svgText !== 'string') return false;
+    const size = svgSize(svgText.slice(0, SVG_PEEK));
+    if (!size) return false;
+    const hasRasterOrText =
+        /<image[\s>]/i.test(svgText) ||
+        /<text[\s>]/i.test(svgText);
+    // Entry's picture dimension includes export stroke/padding and commonly
+    // differs from the SVG viewBox by a few pixels. Rejecting that normal
+    // difference replaced most imported vectors with low-resolution PNG
+    // previews. Pure SVG remains sharp and is drawn at the project dimension
+    // by SpritePass, so its metadata size does not need to be identical.
+    return !hasRasterOrText && size.width > 0 && size.height > 0;
+}
+
 /**
  * 모양 그림 텍스처 저장소.
  *
@@ -176,6 +226,11 @@ export class TextureCache {
         this.canvasFactory = options.canvasFactory || (() => (
             typeof document !== 'undefined' ? document.createElement('canvas') : null
         ));
+        // Entry/Pixi rasterizes vector costumes for the current renderer.  A
+        // small SVG metadata size must not become the final GPU bitmap size.
+        this.svgRasterScale = Math.max(1, Math.min(3, Number(options.svgRasterScale) || 2));
+        this.vectorSources = new Set();
+        this.svgProbes = new Map();
         // 다른 출처의 모양도 **받으러 간다**(기본값).
         //
         // 전에는 반대였다. "playentry는 CORS 헤더를 주지 않으니 어차피 못 받는다"고
@@ -202,29 +257,181 @@ export class TextureCache {
         this.pending = new Map();
         /** @type {Map<string, string>} 주소 → 실패 이유 */
         this.failed = new Map();
+        /** @type {Map<string, string>} 요청 주소 → 대체(fallback) 주소 */
+        this.fallbacks = new Map();
         // Enabled by Runtime only for programs that use reach_something.
         this.collectAlphaMasks = false;
+        this.textTextures = new Map();
+        this._fontEpoch = 0;
+        this._fontReady = () => { this._fontEpoch++; };
+        globalThis.document?.fonts?.addEventListener?.('loadingdone',this._fontReady);
+
     }
 
     /** 올라간 텍스처. 아직 없으면 null — 그릴 쪽은 건너뛴다. */
     get(src) {
-        const entry = this.textures.get(src);
+        let entry = this.textures.get(src);
+        if (!entry && this.fallbacks.has(src)) {
+            entry = this.textures.get(this.fallbacks.get(src));
+        }
         return entry ? entry.tex : null;
     }
 
+    /** Rasterize only when content/layout changes; transforms stay on the GPU. */
+    getText(vm,e) {
+        const object=vm.objects[vm.entObject[e]],start=object.start||{};
+        const text=String(vm.entTexts?.[e]??vm.texts?.[vm.entObject[e]]??start.text??'');
+        const style=vm.entTextStyles?.[e]||vm.textStyles?.[vm.entObject[e]]||{};
+        const font=style.font||start.font||`${start.fontSize||12}px sans-serif`;
+        const fontSize=Number(style.fontSize)||parseFloat(font.match(/([\d.]+)px/)?.[1])||12;
+        const wrap=Boolean(start.lineBreak),align=Number(start.textAlign)||0;
+        const color=style.color||start.color||'#000000',background=style.background||start.background||'transparent';
+        const underline=style.underline ?? start.underline, strike=style.strike ?? start.strike;
+        if (!text && background === 'transparent') return null;
+        const width=wrap?Math.max(1,vm.entW[e]):Math.max(0,Number(vm.entW[e])||0),height=wrap?Math.max(1,vm.entH[e]):Math.max(0,Number(vm.entH[e])||0);
+        const key=JSON.stringify([this._fontEpoch,text,font,fontSize,color,background,width,height,wrap,align,!!underline,!!strike]);
+        const found=this.textTextures.get(key);
+        if(found){this.textTextures.delete(key);this.textTextures.set(key,found);return found;}
+        const canvas=this.canvasFactory?.();const ctx=canvas?.getContext?.('2d');if(!ctx)return null;
+        ctx.font=font;
+        const lines=[];
+        for(const line of text.split('\n')) {
+            if(!wrap){lines.push(line);continue;}
+            let chunk='';
+            for(const char of line){if(chunk&&ctx.measureText(chunk+char).width>width){lines.push(chunk);chunk='';}chunk+=char;}
+            lines.push(chunk);
+        }
+        const lineHeight=fontSize+2,pad=2;
+        const w=width||Math.max(1,...lines.map(line=>ctx.measureText(line).width));
+        const h=height||Math.max(lineHeight,lines.length*lineHeight);
+        const resolution=Math.min(2,4096/(w+pad*2),4096/(h+pad*2));
+        canvas.width=Math.max(1,Math.ceil((w+pad*2)*resolution));canvas.height=Math.max(1,Math.ceil((h+pad*2)*resolution));
+        ctx.setTransform(resolution,0,0,resolution,pad*resolution,pad*resolution);
+        ctx.font=font;ctx.textBaseline='alphabetic';
+        if(background!=='transparent'){ctx.fillStyle=background;ctx.fillRect(0,0,w,h);}
+        if(wrap){ctx.beginPath();ctx.rect(0,0,w,h);ctx.clip();}
+        ctx.fillStyle=color;ctx.strokeStyle=color;
+        ctx.textAlign=align===2?'right':align===1?'left':'center';
+        const x=align===2?w:align===1?0:w/2;
+        const metrics=ctx.measureText('Mg');const ascent=metrics.actualBoundingBoxAscent||fontSize*.8,descent=metrics.actualBoundingBoxDescent||fontSize*.2;
+        const baseline=((wrap?lineHeight:h-(lines.length-1)*lineHeight)-ascent-descent)/2+ascent;
+        for(let i=0;i<lines.length;i++){
+            const y=i*lineHeight+baseline;ctx.fillText(lines[i],x,y);
+            if(underline||strike){const advance=ctx.measureText(lines[i]).width,left=align===2?w-advance:align===1?0:(w-advance)/2;
+                ctx.lineWidth=Math.max(1,fontSize/16);
+                for(const offset of [underline?fontSize*.08:null,strike?-fontSize*.3:null])if(offset!==null){ctx.beginPath();ctx.moveTo(left,y+offset);ctx.lineTo(left+advance,y+offset);ctx.stroke();}
+            }
+        }
+        const gl=this.gl,tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,canvas);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+        const result={tex,w:w+pad*2,h:h+pad*2,regX:pad+(wrap||align===0?w/2:align===2?w:0),regY:pad+h/2};
+        this.textTextures.set(key,result);
+        if(this.textTextures.size>256){const oldest=this.textTextures.keys().next().value;gl.deleteTexture(this.textTextures.get(oldest).tex);this.textTextures.delete(oldest);}
+        return result;
+    }
+
     /** Alpha-aware Entry touching test. Coordinates are picture pixels. */
-    hitAlpha(src, x, y) {
-        const entry = this.textures.get(src);
+    hitAlpha(src, x, y, logicalW = 0, logicalH = 0) {
+        let entry = this.textures.get(src);
+        if (!entry && this.fallbacks.has(src)) {
+            entry = this.textures.get(this.fallbacks.get(src));
+        }
         if (!entry) return true;
-        const px = Math.floor(x);
-        const py = Math.floor(y);
+        const scaleX = (logicalW > 0 && entry.w > 0) ? entry.w / logicalW : 1;
+        const scaleY = (logicalH > 0 && entry.h > 0) ? entry.h / logicalH : 1;
+        const px = Math.floor(x * scaleX);
+        const py = Math.floor(y * scaleY);
         if (px < 0 || py < 0 || px >= entry.w || py >= entry.h) return false;
         if (!entry.alphaMask) return true;
         const index = py * entry.w + px;
         return Boolean(entry.alphaMask[index >> 3] & (1 << (index & 7)));
     }
 
-    has(src) { return this.textures.has(src); }
+    /**
+     * SVG 모양의 프레이밍과 치수를 검사하여 필요 시 PNG 쌍(twin)으로 교체한다.
+     * PNG 로드 실패(404 등) 시 원래 SVG로 즉각 복구할 수 있도록 fallback을 유지한다.
+     * @param {object} picture
+     * @returns {Promise<string|null>}
+     */
+    async resolvePictureSource(picture) {
+        if (!picture || !picture.src) return picture?.src ?? null;
+        if (!picture.pngSrc) return picture.src;
+        const isSvg = picture.imageType === 'svg'
+            || (typeof picture.src === 'string' && (picture.src.endsWith('.svg') || picture.src.includes('.svg')));
+        if (!isSvg) return picture.src;
+
+        const origSvgSrc = picture.svgSrc || picture.origSrc || picture.src;
+        this.vectorSources.add(origSvgSrc);
+        // PNG가 실패할 경우 원래의 SVG로 fallback할 수 있도록 등록
+        this.fallbacks.set(picture.pngSrc, origSvgSrc);
+        this.fallbacks.set(origSvgSrc, picture.pngSrc);
+
+        let svgText = picture.svgHead || null;
+        if (!svgText) {
+            try {
+                svgText = await this._probeSvg(origSvgSrc);
+            } catch {
+                // 네트워크 에러나 CORS 에러 시 안전하게 PNG 트윈 선택 (fallback 등록 유지)
+                picture.src = picture.pngSrc;
+                return picture.pngSrc;
+            }
+        }
+        if (!svgText || !vectorIsBetter(picture, svgText)) {
+            picture.src = picture.pngSrc;
+            return picture.pngSrc;
+        }
+        return picture.src;
+    }
+
+    _probeSvg(src) {
+        if (this.svgProbes.has(src)) return this.svgProbes.get(src);
+        const probe = (async () => {
+            if (typeof fetch !== 'function') return null;
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            let timer;
+            try {
+                const request = (async () => {
+                    const response = await fetch(this.resolve(src), controller ? {signal: controller.signal} : {});
+                    return response?.ok ? response.text() : null;
+                })();
+                if (!(this.timeoutMs > 0)) return await request;
+                // Bound the body read too. Aborting alone is insufficient for
+                // an unresponsive loader, and the image timeout starts later.
+                return await Promise.race([request, new Promise((_, reject) => {
+                    timer = setTimeout(() => {
+                        controller?.abort();
+                        reject(new Error('SVG probe timed out'));
+                    }, this.timeoutMs);
+                })]);
+            } finally { clearTimeout(timer); }
+        })();
+        this.svgProbes.set(src, probe);
+        return probe;
+    }
+
+    /**
+     * 전체 오브젝트의 picture들에 대해 SVG/PNG twin 검사를 병렬로 완료한다.
+     * @param {Array<object>} objects
+     */
+    async resolveTwinPictures(objects) {
+        const pictures = [];
+        for (const object of objects || []) {
+            for (const picture of object?.pictures || []) {
+                if (picture?.pngSrc && (picture.imageType === 'svg' || picture.src?.endsWith?.('.svg'))) {
+                    pictures.push(picture);
+                }
+            }
+        }
+        // Large multi-scene projects otherwise start hundreds of probes and
+        // allocate response bodies together. Preserve the all-ready barrier.
+        let next = 0;
+        await Promise.all(Array.from({length: Math.min(8, pictures.length)}, async () => {
+            while (next < pictures.length) await this.resolvePictureSource(pictures[next++]);
+        }));
+    }
 
     /** 주소 목록을 미리 받는다. **실패해도 거부하지 않는다** — 한 모양이 깨졌다고
      *  작품 전체를 못 열면 더 나쁘다. 실패는 `failed`에 모인다. */
@@ -271,18 +478,6 @@ export class TextureCache {
                 resolve();
                 return;
             }
-            const url = this.resolve(src);
-            if (!this.allowCrossOrigin && this.isCrossOrigin(url)) {
-                this.failed.set(src, '다른 출처의 모양이라 받지 않았다(CORS)');
-                resolve();
-                return;
-            }
-            const img = new this.ImageCtor();
-            // 같은 출처면 필요 없지만, 대시보드처럼 도메인을 붙여 받을 때는
-            // 이게 없으면 텍스처로 올리는 순간 CORS로 막힌다.
-            img.crossOrigin = 'anonymous';
-            // 한 장이 끝까지 대답하지 않아도 작품 열기는 계속돼야 한다.
-            // (끊은 뒤에 늦게 온 onload/onerror는 `done`이 막는다)
             let done = false;
             let timer = null;
             const finish = (reason) => {
@@ -294,25 +489,54 @@ export class TextureCache {
                 resolve();
             };
             if (this.timeoutMs > 0 && typeof setTimeout === 'function') {
-                // unref하지 않는다 — Node에서 unref하면 타이머가 뜨기 전에
-                // 프로세스가 끝나 버려서 기다리던 약속이 영원히 안 풀린다.
                 timer = setTimeout(
-                    () => finish(`시간 초과(${this.timeoutMs}ms) — ${url}`),
+                    () => finish(`시간 초과(${this.timeoutMs}ms) — ${src}`),
                     this.timeoutMs,
                 );
             }
-            img.onload = () => {
-                if (done) return;
-                let reason = '';
-                try {
-                    this._upload(src, img);
-                } catch (e) {
-                    reason = String(e && e.message ? e.message : e);
+
+            const tryLoad = (currentSrc, isFallback = false) => {
+                const url = this.resolve(currentSrc);
+                if (!this.allowCrossOrigin && this.isCrossOrigin(url)) {
+                    if (!isFallback && this.fallbacks.has(src)) {
+                        tryLoad(this.fallbacks.get(src), true);
+                        return;
+                    }
+                    finish('다른 출처의 모양이라 받지 않았다(CORS)');
+                    return;
                 }
-                finish(reason);
+                const img = new this.ImageCtor();
+                img.crossOrigin = 'anonymous';
+                img.onload = () => {
+                    if (done) return;
+                    let reason = '';
+                    try {
+                        this._upload(src, img);
+                        if (currentSrc !== src) {
+                            const entry = this.textures.get(src);
+                            if (entry) this.textures.set(currentSrc, entry);
+                        }
+                    } catch (e) {
+                        reason = String(e && e.message ? e.message : e);
+                    }
+                    if (reason && !isFallback && this.fallbacks.has(src)) {
+                        tryLoad(this.fallbacks.get(src), true);
+                        return;
+                    }
+                    finish(reason);
+                };
+                img.onerror = () => {
+                    if (done) return;
+                    if (!isFallback && this.fallbacks.has(src)) {
+                        tryLoad(this.fallbacks.get(src), true);
+                        return;
+                    }
+                    finish(`받지 못했다(404/CORS) — ${url}`);
+                };
+                img.src = url;
             };
-            img.onerror = () => finish(`받지 못했다(404/CORS) — ${url}`);
-            img.src = url;
+
+            tryLoad(src, false);
         });
     }
 
@@ -321,6 +545,11 @@ export class TextureCache {
         const w = img.naturalWidth || img.width || 0;
         const h = img.naturalHeight || img.height || 0;
         if (!(w > 0) || !(h > 0)) throw new Error(`모양 크기가 잘못됐다(${w}×${h})`);
+        const vector = this.vectorSources.has(src)
+            || /\.svg(?:$|[?#])/i.test(String(src));
+        const rasterScale = vector ? this.svgRasterScale : 1;
+        const uploadW = Math.max(1, Math.min(4096, Math.round(w * rasterScale)));
+        const uploadH = Math.max(1, Math.min(4096, Math.round(h * rasterScale)));
 
         // Chrome은 SVG가 Image.onload까지 끝났어도 WebGL1의 HTMLImageElement 업로드를
         // INVALID_VALUE/bad image data로 거부할 수 있다(기본 엔트리봇 SVG에서 재현).
@@ -330,20 +559,20 @@ export class TextureCache {
         let alphaMask = null;
         const canvas = this.canvasFactory?.();
         if (canvas) {
-            canvas.width = w;
-            canvas.height = h;
+            canvas.width = uploadW;
+            canvas.height = uploadH;
             const ctx = canvas.getContext?.('2d');
             if (!ctx) throw new Error('모양을 비트맵으로 바꿀 2D 캔버스가 없다');
-            ctx.drawImage(img, 0, 0, w, h);
+            ctx.drawImage(img, 0, 0, uploadW, uploadH);
             source = canvas;
             // `reach_something` ignores transparent pixels in Entry. Keep one
             // bit per source pixel (rather than retaining 4-byte RGBA data).
             // A fully transparent padding-heavy 960x540 picture then costs
             // about 63KiB and no canvas needs to stay alive.
             if (this.collectAlphaMasks) try {
-                const rgba = ctx.getImageData(0, 0, w, h).data;
-                alphaMask = new Uint8Array(Math.ceil((w * h) / 8));
-                for (let pixel = 0, offset = 3; pixel < w * h; pixel += 1, offset += 4) {
+                const rgba = ctx.getImageData(0, 0, uploadW, uploadH).data;
+                alphaMask = new Uint8Array(Math.ceil((uploadW * uploadH) / 8));
+                for (let pixel = 0, offset = 3; pixel < uploadW * uploadH; pixel += 1, offset += 4) {
                     if (rgba[offset] > 0) alphaMask[pixel >> 3] |= 1 << (pixel & 7);
                 }
             } catch {
@@ -365,16 +594,23 @@ export class TextureCache {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         this.textures.set(src, {
             tex,
-            w,
-            h,
+            w: uploadW,
+            h: uploadH,
+            logicalW: w,
+            logicalH: h,
             alphaMask,
         });
     }
 
     dispose() {
+        globalThis.document?.fonts?.removeEventListener?.('loadingdone',this._fontReady);
+        for(const {tex} of this.textTextures.values())this.gl.deleteTexture(tex);
+        this.textTextures.clear();
         for (const { tex } of this.textures.values()) this.gl.deleteTexture(tex);
         this.textures.clear();
         this.pending.clear();
+        this.svgProbes.clear();
+        this.fallbacks.clear();
     }
 }
 
@@ -582,16 +818,24 @@ export class PenFramebuffer {
         this.spareFbo = null;
         this.spareTex = null;
         this.spareDepth = null;
+        this.hasMeaningfulContent = false;
+        this.hasCompletedMeaningfulPen = false;
         this.width = 0;
         this.height = 0;
     }
 
-    /** 렌더링에 노출할 텍스처. 이번 틱에서 지운 적이 있다면 틱이 끝날 때까지 이전 완성본을, 점진적 렌더러는 실시간 버퍼를 돌려준다. */
+    /** 렌더링에 노출할 텍스처. 틱 진행 중(지운 상태 포함)에는 이전 완결본을 노출해 깜빡임과 찢어짐을 차단한다. */
     get presentationTex() {
         if (this.erasedThisTick && this.completedTex) {
             return this.completedTex;
         }
-        return this.tex;
+        return this.completedTex || this.tex;
+    }
+
+    get presentationLayers() {
+        const live = this.presentationTex;
+        return this.refinementUnderlay && live !== this.refinementUnderlay
+            ? [this.refinementUnderlay, live] : live;
     }
 
     /** 필요한 크기로 맞춘다. 다시 만들었으면 true(= 펜 내용이 사라졌다). */
@@ -647,18 +891,43 @@ export class PenFramebuffer {
         this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
     }
 
+    /** A multi-tick scan can repaint without an explicit erase. In that case
+     * completedTex still aliases the working texture: merely holding commits
+     * cannot preserve it. Snapshot once per whole scan, not once per tick. */
+    beginPresentation() {
+        if (!this.presentationHeld && (!this.completedTex || this.completedTex === this.tex)
+            && this.fbo && this.tex && this.spareTex) {
+            const gl = this.gl;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+            gl.bindTexture(gl.TEXTURE_2D, this.spareTex);
+            gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, this.width, this.height);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            this.completedTex = this.spareTex;
+        }
+        this.presentationHeld = true;
+    }
+
     /** 펜 모두 지우기. **투명**으로 지운다 — 배경색으로 지우면 합성할 때 모양을 덮는다. */
     clear(preserveCompleted = true) {
+        if (!preserveCompleted) this.presentationHeld = false;
+        if (!preserveCompleted) {
+            this.refinementUnderlay = null;
+            // A new run has no previous completed frame to present.
+            this.completedTex = null;
+            this.hasCompletedMeaningfulPen = false;
+        }
+
         // 첫 지우기에서는 직전 완성 FBO와 빈 작업 FBO를 맞바꾼다. 이전 구현은
         // copyTexSubImage2D로 화면 전체를 복사해 ray caster에서 GPU 동기화를 일으켰다.
         // 포인터 교환이면 같은 완성 화면을 보존하면서 픽셀 복사는 0회다.
-        if (preserveCompleted && !this.erasedThisTick && this.spareFbo) {
+        if (preserveCompleted && !this.presentationHeld && !this.erasedThisTick && this.spareFbo) {
             this.completedTex = this.tex;
             [this.fbo, this.spareFbo] = [this.spareFbo, this.fbo];
             [this.tex, this.spareTex] = [this.spareTex, this.tex];
             [this.depth, this.spareDepth] = [this.spareDepth, this.depth];
         }
         this.erasedThisTick = true;
+        this.hasMeaningfulContent = false;
         const gl = this.gl;
         this.bind();
         gl.disable(gl.SCISSOR_TEST);
@@ -670,11 +939,15 @@ export class PenFramebuffer {
     /** 틱이 끝났을 때 완전한 프레임을 보존해 틱 진행 중 깜빡임을 막는다. */
     commitCompleted() {
         if (!this.fbo || !this.tex) return;
+        if (this.presentationHeld) return;
         this.completedTex = this.tex;
+        if (this.hasMeaningfulContent) this.hasCompletedMeaningfulPen = true;
         this.erasedThisTick = false;
     }
 
     dispose() {
+        this.refinementUnderlay = null;
+        this.presentationHeld = false;
         const gl = this.gl;
         if (this.fbo) gl.deleteFramebuffer(this.fbo);
         if (this.tex) gl.deleteTexture(this.tex);
@@ -689,6 +962,8 @@ export class PenFramebuffer {
         this.spareFbo = null;
         this.spareTex = null;
         this.spareDepth = null;
+        this.hasMeaningfulContent = false;
+        this.hasCompletedMeaningfulPen = false;
     }
 }
 
@@ -704,8 +979,58 @@ export class PenFramebuffer {
  * `scaleY: -1`인 이유: 프레임버퍼 텍스처의 첫 줄은 **아래쪽**이라 그냥 얹으면
  * 위아래가 뒤집힌다. 꼭짓점을 뒤집어 맞춘다(UV를 뒤집는 것과 같다).
  */
+export class OpenFillCache {
+    constructor(gl, canvasFactory = () => globalThis.document?.createElement('canvas')) {
+        this.gl = gl; this.canvasFactory = canvasFactory; this.entries = new Map();
+    }
+    sync(vm, width, height) {
+        const live = new Set();
+        for (let entity = 0; entity < (vm?.entityCapacity || 0); entity++) {
+            const pen = vm.pens?.[entity];
+            if (!vm.entAlive[entity] || !vm._onCurrentScene(vm.entObject[entity]) || !pen?.filling || pen.path.length < 6) continue;
+            live.add(entity);
+            let entry = this.entries.get(entity);
+            if (!entry) {
+                const canvas = this.canvasFactory(), ctx = canvas?.getContext?.('2d');
+                if (!ctx) continue;
+                entry = { canvas, ctx, tex: this.gl.createTexture() };
+                this.entries.set(entity, entry);
+            }
+            const signature = `${pen.pathRevision || 0}/${pen.path.length}/${pen.fillColor}/${pen.fillOpacity}/${pen.down}/${pen.color}/${pen.opacity}/${pen.thickness}/${vm.wireframeMode}`;
+            if (entry.pen === pen && entry.signature === signature && entry.canvas.width === width && entry.canvas.height === height) continue;
+            const {canvas,ctx,tex} = entry, gl = this.gl;
+            canvas.width = width; canvas.height = height;
+            ctx.setTransform(width / STAGE_WIDTH, 0, 0, -height / STAGE_HEIGHT, width / 2, height / 2);
+            ctx.beginPath();ctx.moveTo(pen.path[0],pen.path[1]);
+            for (let i=2;i<pen.path.length;i+=2) ctx.lineTo(pen.path[i],pen.path[i+1]);
+            // Canvas handles concave paths without the convex mesh fast path's
+            // overlapping triangle fan. Repaint, rather than blend the same
+            // translucent open polygon repeatedly into the retained pen layer.
+            if (!vm.wireframeMode) {ctx.fillStyle=pen.fillColor;ctx.globalAlpha=1-pen.fillOpacity/100;ctx.fill();}
+            if (pen.down || vm.wireframeMode) {ctx.strokeStyle=pen.color;ctx.lineWidth=pen.thickness;ctx.globalAlpha=1-pen.opacity/100;ctx.stroke();}
+            const flip=gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL), premultiply=gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+            try {
+                gl.bindTexture(gl.TEXTURE_2D,tex);
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+                gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,canvas);
+                gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+            } finally {gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,flip);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,premultiply);}
+            entry.pen=pen;entry.signature=signature;
+        }
+        for (const [entity,entry] of this.entries) if (!live.has(entity)) {this.gl.deleteTexture(entry.tex);this.entries.delete(entity);}
+    }
+    get(entity) {return this.entries.get(entity)?.tex || null;}
+    delete(entity) {const entry=this.entries.get(entity);if(entry){this.gl.deleteTexture(entry.tex);this.entries.delete(entity);}}
+    dispose() {for(const entry of this.entries.values())this.gl.deleteTexture(entry.tex);this.entries.clear();}
+}
+
 export function compositePen(pass, penTex, stageWidth = STAGE_WIDTH, stageHeight = STAGE_HEIGHT) {
     if (!penTex) return;
+    if (Array.isArray(penTex)) {
+        for (const texture of penTex) compositePen(pass, texture, stageWidth, stageHeight);
+        return;
+    }
     pass.draw(penTex, {
         x: 0, y: 0, w: stageWidth, h: stageHeight,
         scaleX: 1, scaleY: -1, rotation: 0,
@@ -728,33 +1053,80 @@ export function compositePen(pass, penTex, stageWidth = STAGE_WIDTH, stageHeight
  * @param {TextureCache} cache
  * @param {number[]} [order] 오브젝트 번호의 그리는 순서(뒤→앞). 없으면 목록 역순.
  */
-export function drawEntities(pass, vm, cache, order, includeObject = null) {
-    const objects = vm.objects || [];
-    // VM이 z순서(`맨 앞으로 보내기`)와 **지금 장면**을 들고 있으면 그걸 따른다.
-    // 목록 역순은 그걸 모르는 쪽(가짜 vm을 쓰는 테스트)의 기본값이다.
-    const seq = order
-        || (typeof vm.drawOrder === 'function' ? vm.drawOrder() : defaultOrder(objects.length));
-    for (let k = 0; k < seq.length; k += 1) {
-        const objectIndex = seq[k];
-        const object = objects[objectIndex];
-        if (!object || object.objectType === 'textBox') continue;
-        if (includeObject && !includeObject(objectIndex, object, vm)) continue;
-        for (let e = 0; e < vm.entityCapacity; e += 1) {
-            if (!vm.entAlive[e] || vm.entObject[e] !== objectIndex) continue;
-            if (!vm.entVisible[e]) continue;
-            const picture = object.pictures[vm.entShape[e]];
-            if (!picture || !picture.src) continue;
-            const tex = cache.get(picture.src);
-            if (!tex) { pass.stats.skippedNoTexture += 1; continue; }
-            pass.draw(tex, {
-                x: vm.entX[e], y: vm.entY[e],
-                w: vm.entW[e], h: vm.entH[e],
-                scaleX: vm.entScaleX[e], scaleY: vm.entScaleY[e],
-                rotation: vm.entRot[e],
-                regX: vm.entRegX[e], regY: vm.entRegY[e],
-                hsv: vm.entHsv[e], bright: vm.entBright[e], alpha: vm.entAlpha[e],
-            });
+/**
+ * DutScript 호환 모드에서 3D 펜 씬 위에 잔류하는 스크린샷 placeholder 오브젝트를 판정한다.
+ *
+ * 5대 안전 조건 (DORONGI_THUMBNAIL_TEMPORAL_RENDER_OBJROOM_HANDOFF_2026-10-15.md):
+ * 1. DutScript 호환 모드다.
+ * 2. 오브젝트 script가 실제로 비어 있다.
+ * 3. picture가 하나이고 object/picture 이름이 screenshot 캡처 패턴이다.
+ * 4. scale 적용 크기가 무대 너비·높이의 대부분을 덮는다.
+ * 초기화 중에도 Dut 환경의 정적 표지를 숨긴다. 펜 프레임 완성을
+ * 기다리면 틱 양보 설정에 따라 표지가 실제 장면을 계속 가리게 된다.
+ * VM의 entVisible 원본 값은 덮어쓰지 않는다.
+ */
+export function isDutPlaceholderScreenshot(objectIndex, object, vm, hasSceneCompletedPen = false) {
+    if (!vm?.dutCompatibility || !object) return false;
+
+    // 2. 오브젝트 script가 실제로 비어 있다.
+    if ((object.scriptCount || 0) > 0 || (Array.isArray(object.script) && object.script.length > 0)) {
+        return false;
+    }
+
+    // 3. picture가 하나이고 object/picture 이름이 screenshot 캡처 패턴이다.
+    const pictures = object.pictures || [];
+    if (pictures.length !== 1) return false;
+    const name = object.name || '';
+    const picName = pictures[0]?.name || '';
+    const isScreenshotPattern = /(screenshot|스크린샷|화면\s*캡처|썸네일|thumbnail|표지|cover|시작\s*화면)/i.test(name)
+        || /(screenshot|스크린샷|화면\s*캡처|썸네일|thumbnail|표지|cover|시작\s*화면)/i.test(picName);
+    if (!isScreenshotPattern) return false;
+
+    // 4. scale 적용 크기가 무대 너비·높이의 대부분을 덮는다.
+    for (let e = 0; e < vm.entityCapacity; e += 1) {
+        if (!vm.entAlive[e] || vm.entObject[e] !== objectIndex) continue;
+        const w = Math.abs(vm.entW[e] * vm.entScaleX[e]);
+        const h = Math.abs(vm.entH[e] * vm.entScaleY[e]);
+        if (w >= STAGE_WIDTH * 0.75 && h >= STAGE_HEIGHT * 0.75) {
+            return true;
         }
+    }
+    return false;
+}
+
+export function drawEntity(pass, vm, cache, e) {
+    const object=vm.objects?.[vm.entObject[e]];
+    if(!object || !vm.entAlive[e] || !vm.entVisible[e])return;
+    let tex,w=vm.entW[e],h=vm.entH[e],regX=vm.entRegX[e],regY=vm.entRegY[e];
+    if(object.objectType==='textBox') {
+        const text=cache.getText?.(vm,e);if(!text)return;
+        ({tex,w,h,regX,regY}=text);
+    } else {
+        const picture=object.pictures?.[vm.entShape[e]];
+        if(!picture?.src)return;
+        tex=cache.get(picture.src);
+        if(!tex){if(pass.stats)pass.stats.skippedNoTexture++;return;}
+    }
+    pass.draw(tex,{x:vm.entX[e],y:vm.entY[e],w,h,regX,regY,
+        scaleX:vm.entScaleX[e],scaleY:vm.entScaleY[e],rotation:vm.entRot[e],
+        hsv:vm.entHsv[e],bright:vm.entBright[e],alpha:vm.entAlpha[e]});
+}
+
+export function drawEntities(pass, vm, cache, order, includeObject = null, hasSceneCompletedPen = false) {
+    const objects=vm.objects||[];
+    const seq=order||(typeof vm.drawOrder==='function'?vm.drawOrder():defaultOrder(objects.length));
+    const allowed=new Set(seq);
+    const entities=typeof vm.entityDrawOrder==='function'?vm.entityDrawOrder():null;
+    if(entities) {
+        for(const e of entities){const oi=vm.entObject[e],object=objects[oi];
+            if(!allowed.has(oi)||!object||isDutPlaceholderScreenshot(oi,object,vm,hasSceneCompletedPen))continue;
+            if(includeObject&&!includeObject(oi,object,vm))continue;
+            drawEntity(pass,vm,cache,e);
+        }
+    } else for(const oi of seq){const object=objects[oi];
+        if(!object||isDutPlaceholderScreenshot(oi,object,vm,hasSceneCompletedPen))continue;
+        if(includeObject&&!includeObject(oi,object,vm))continue;
+        for(let e=0;e<vm.entityCapacity;e++)if(vm.entObject[e]===oi)drawEntity(pass,vm,cache,e);
     }
 }
 
@@ -762,33 +1134,47 @@ export function drawEntities(pass, vm, cache, order, includeObject = null) {
  * Entry 레이어 순서대로 `오브젝트의 펜 → 오브젝트 모양`을 합성한다.
  * `penTextureFor`는 실제로 펜을 쓴 오브젝트에만 텍스처를 돌려주면 된다.
  */
-export function drawLayeredScene(pass, vm, cache, penTextureFor, order = null) {
+export function drawLayeredScene(pass, vm, cache, penTextureFor, order = null, options = {}) {
+    const hasSceneCompletedPen = typeof options === 'boolean'
+        ? options
+        : Boolean(options?.hasSceneCompletedPen);
     const seq = order
         || (typeof vm.drawOrder === 'function' ? vm.drawOrder() : defaultOrder(vm.objects?.length || 0));
     const drawnPen = new Set();
-
-    // Entry 작품은 무대 크기의 스프라이트를 배경으로 많이 쓴다. 오브젝트
-    // 목록의 z순서가 잘못 저장된 작품에서도 이 그림이 펜 3D 화면을
-    // 덮지 않도록 가장 먼저 한 번만 그린다.
-    const backdropObjects = new Set();
-    for (const objectIndex of seq) {
-        const object = vm.objects?.[objectIndex];
-        if (!isStageBackdropObject(objectIndex, object, vm)) continue;
-        backdropObjects.add(objectIndex);
-        drawEntities(pass, vm, cache, [objectIndex]);
+    if(typeof vm.entityDrawOrder==='function') {
+        const allowed=new Set(seq);
+        for(const e of vm.entityDrawOrder()) {
+            const oi=vm.entObject[e],object=vm.objects?.[oi];
+            if(!allowed.has(oi)||!object||isDutPlaceholderScreenshot(oi,object,vm,hasSceneCompletedPen))continue;
+            if(!drawnPen.has(oi)) {
+                const pen=penTextureFor?.(oi);if(pen)compositePen(pass,pen,STAGE_WIDTH,STAGE_HEIGHT);
+                drawnPen.add(oi);
+            }
+            const clonePen = penTextureFor?.(`clone_${e}`);
+            if (clonePen) compositePen(pass, clonePen, STAGE_WIDTH, STAGE_HEIGHT);
+            drawEntity(pass,vm,cache,e);
+        }
+        return;
     }
 
+
+    // A stage-sized object may be a foreground fade or mask. Its explicit
+    // z-order remains authoritative; size alone must never turn it into a backdrop.
     for (const objectIndex of seq) {
+        if (vm?.objectScene && vm.objectScene[objectIndex] !== vm.sceneIndex) continue;
+        const object = vm.objects?.[objectIndex];
+        if (isDutPlaceholderScreenshot(objectIndex, object, vm, hasSceneCompletedPen)) continue;
         const penTexture = penTextureFor?.(objectIndex);
         if (penTexture) {
             compositePen(pass, penTexture, STAGE_WIDTH, STAGE_HEIGHT);
             drawnPen.add(objectIndex);
         }
-        if (!backdropObjects.has(objectIndex)) drawEntities(pass, vm, cache, [objectIndex]);
+        drawEntities(pass, vm, cache, [objectIndex], null, hasSceneCompletedPen);
     }
     if (penTextureFor) {
         const count = Math.max(1, vm?.objects?.length || 1);
         for (let i = 0; i < count; i += 1) {
+            if (vm?.objectScene && vm.objectScene[i] !== vm.sceneIndex) continue;
             if (!drawnPen.has(i)) {
                 const penTexture = penTextureFor(i);
                 if (penTexture) compositePen(pass, penTexture, STAGE_WIDTH, STAGE_HEIGHT);
@@ -864,18 +1250,16 @@ export function pointInQuad(quad, x, y) {
  * @param {number} y
  * @returns {number} 오브젝트 번호, 없으면 -1
  */
-export function pickObjectAt(vm, x, y) {
+export function pickEntityAt(vm, x, y, hasSceneCompletedPen = false) {
     const objects = (vm && vm.objects) || [];
     if (!objects.length) return -1;
     const seq = typeof vm.drawOrder === 'function' ? vm.drawOrder() : defaultOrder(objects.length);
     const quad = new Float64Array(8);
-    for (let k = seq.length - 1; k >= 0; k -= 1) {
-        const objectIndex = seq[k];
-        const object = objects[objectIndex];
-        if (!object) continue;
-        for (let e = 0; e < vm.entityCapacity; e += 1) {
-            if (!vm.entAlive[e] || vm.entObject[e] !== objectIndex) continue;
-            if (!vm.entVisible[e]) continue;
+    const entitySeq=typeof vm.entityDrawOrder==='function'?vm.entityDrawOrder():Array.from(seq).flatMap(oi=>Array.from({length:vm.entityCapacity},(_,e)=>e).filter(e=>vm.entAlive[e]&&vm.entObject[e]===oi));
+    for(let i=entitySeq.length-1;i>=0;i--) {
+        const e=entitySeq[i],objectIndex=vm.entObject[e],object=objects[objectIndex];
+        if(!object||!vm.entAlive[e]||isDutPlaceholderScreenshot(objectIndex,object,vm,hasSceneCompletedPen))continue;
+            if (!vm.entVisible[e] || vm.entAlpha?.[e] > 99.9) continue;
             let w = vm.entW[e];
             let h = vm.entH[e];
             let regX = vm.entRegX[e];
@@ -906,10 +1290,15 @@ export function pickObjectAt(vm, x, y) {
                 vm.entScaleX[e], vm.entScaleY[e], vm.entRot[e],
                 regX, regY,
             );
-            if (pointInQuad(quad, x, y)) return objectIndex;
-        }
+            if (pointInQuad(quad, x, y)) return e;
     }
     return -1;
+}
+
+/** 오브젝트 번호만 필요했던 기존 호출자를 위한 호환 wrapper. */
+export function pickObjectAt(vm, x, y, hasSceneCompletedPen = false) {
+    const entityIndex = pickEntityAt(vm, x, y, hasSceneCompletedPen);
+    return entityIndex >= 0 ? vm.entObject[entityIndex] : -1;
 }
 
 /** 작품 안의 모든 모양 주소 — 미리 받을 목록. */

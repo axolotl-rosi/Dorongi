@@ -35,8 +35,9 @@ const DEFAULTS = {
     renderMode: 'auto',
     renderQuality: 'auto',
     tessMode: 'auto',
-    dutMode: false,
+    dutMode: 'auto',
     dororongMode: false,
+    preserveLoopYield: false,
     axolotlMode: false,
     diagnostics: false,
     volume: 100,
@@ -57,8 +58,9 @@ function sanitizeSettings(raw) {
         renderMode: pick(source.renderMode, ['auto', '60', '120', 'max'], 'auto'),
         renderQuality: pick(source.renderQuality, ['auto', '1', '0.75', '0.5'], 'auto'),
         tessMode: pick(source.tessMode, ['auto', 'on', 'off'], 'auto'),
-        dutMode: source.dutMode === true,
+        dutMode: pick(source.dutMode === true ? 'on' : source.dutMode === false ? 'off' : source.dutMode, ['auto', 'on', 'off'], 'auto'),
         dororongMode: source.dororongMode === true,
+        preserveLoopYield: source.preserveLoopYield === true,
         axolotlMode: source.axolotlMode === true,
         diagnostics: source.diagnostics === true,
         volume: Math.max(0, Math.min(100, Math.round(Number(source.volume ?? 100)))),
@@ -69,6 +71,30 @@ function sanitizeSettings(raw) {
 let enabled = null;
 let settings = { ...DEFAULTS };
 let injected = false;
+let localEntUrl = '';
+let localEntMeta = null;
+let pageModuleReady = false;
+let sentLocalEntUrl = '';
+
+function postLocalEnt(force = false) {
+    if (!pageModuleReady || !localEntMeta) return;
+    if (!force && sentLocalEntUrl === localEntMeta.url) return;
+    sentLocalEntUrl = localEntMeta.url;
+    post({ __eniwanvm: 'local-ent', ...localEntMeta });
+}
+
+// Entry의 serializer는 로컬 꾸러미 자산을 temp/... 문자열로만 남긴다. 파일 선택
+// 순간의 Blob을 document_start에서 보관해 페이지 VM이 원본 그림과 소리를 풀게 한다.
+document.addEventListener('change', (event) => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || input.type !== 'file') return;
+    const file = [...(input.files || [])].find((item) => /\.ent$/i.test(item.name));
+    if (!file) return;
+    if (localEntUrl) URL.revokeObjectURL(localEntUrl);
+    localEntUrl = URL.createObjectURL(file);
+    localEntMeta = { url: localEntUrl, name: file.name, size: file.size };
+    postLocalEnt();
+}, true);
 
 /**
  * 가로챈 프레임들. `host`는 우리가 꽂은 자리인데 **항목이 살아 있는 동안 계속
@@ -107,6 +133,10 @@ function inject() {
     script.onerror = () => {
         for (const item of held) releaseItem(item, '실행기를 불러오지 못했습니다');
     };
+    script.onload = () => {
+        pageModuleReady = true;
+        postLocalEnt(true);
+    };
     parent.append(style, script);
 }
 
@@ -142,6 +172,7 @@ function mount(item) {
     if (item.frame.nextElementSibling !== item.host) item.frame.after(item.host);
 
     inject();
+    postLocalEnt();
     post({ __eniwanvm: 'scan' });
 }
 
@@ -317,12 +348,15 @@ api.storage.onChanged.addListener((changes, area) => {
     if ('renderMode' in changes) settings.renderMode = sanitizeSettings({ renderMode: changes.renderMode.newValue }).renderMode;
     if ('renderQuality' in changes) settings.renderQuality = sanitizeSettings({ renderQuality: changes.renderQuality.newValue }).renderQuality;
     if ('tessMode' in changes) settings.tessMode = sanitizeSettings({ tessMode: changes.tessMode.newValue }).tessMode;
-    if ('dutMode' in changes) settings.dutMode = changes.dutMode.newValue === true;
+    if ('dutMode' in changes) settings.dutMode = sanitizeSettings({ dutMode: changes.dutMode.newValue }).dutMode;
     if ('dororongMode' in changes) settings.dororongMode = changes.dororongMode.newValue === true;
+    if ('preserveLoopYield' in changes) settings.preserveLoopYield = changes.preserveLoopYield.newValue === true;
     if ('axolotlMode' in changes) settings.axolotlMode = changes.axolotlMode.newValue === true;
     if ('diagnostics' in changes) settings.diagnostics = changes.diagnostics.newValue === true;
     if ('volume' in changes) settings.volume = Math.max(0,
         Math.min(100, Math.round(Number(changes.volume.newValue ?? 100))));
+    // Keep remount snapshots in step with the stored settings too.
+    for (const item of held) if (item.host) item.host.dataset.eniwanvmSettings = JSON.stringify(settings);
     // 속도 설정은 돌고 있는 작품에 그대로 먹인다 — 다시 불러올 필요가 없다.
     post({ __eniwanvm: 'settings', settings });
 
@@ -356,7 +390,19 @@ window.addEventListener('message', (event) => {
     if (data.__eniwanvm === 'settings-save') {
         const next = sanitizeSettings({ ...settings, ...data.settings, enabled });
         settings = next;
+        // Update the remount snapshot immediately, not only after storage's echo.
+        for (const item of held) if (item.host) item.host.dataset.eniwanvmSettings = JSON.stringify(next);
         void api.storage.local.set(next);
+    }
+    if (data.__eniwanvm === 'version-check-ask' && typeof data.id === 'string') {
+        void (async () => {
+            try {
+                const result = await api.runtime.sendMessage({ __eniwanvm: 'version-check' });
+                post({ __eniwanvm: 'version-check-answer', id: data.id, result: result || { required: false } });
+            } catch {
+                post({ __eniwanvm: 'version-check-answer', id: data.id, result: { required: false } });
+            }
+        })();
     }
 });
 

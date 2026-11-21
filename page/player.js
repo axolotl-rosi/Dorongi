@@ -19,10 +19,14 @@ import { fetchWork, thumbUrl } from './entry-project.js';
 import { readCurrentEntryProject } from './current-project.js';
 import { fetchNickname } from './entry-user.js';
 import { decideGate } from './gate.js';
+import { mountFileAsk } from './file-ask.js';
+import { mountKeyboardToast, canShowNumpadNotice } from './keyboard-toast.js';
 
 /** `HOST_NICKNAME` — vendor/eniwanvm/isa.js와 같은 번호여야 한다. */
 const HOST_NICKNAME = 17;
-const DORONGI_VERSION = '4.0.0';
+const CHEVRON = '<svg class="ev-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4 Q1.5 3.5 2.5 3.5 L9.5 3.5 Q10.5 3.5 10 4.5 L6.5 8.5 Q6 9 5.5 8.5 Z"/></svg>';
+const DORONGI_VERSION = '5.10.4';
+const DORONGI_BUILD = '20261102.keyboard3';
 
 const ICON = {
     play: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.8 3.2 12.6 8l-7.8 4.8Z"/></svg>',
@@ -44,6 +48,20 @@ const ICON = {
         + '<path d="m10.2 6 3.2 4M13.4 6l-3.2 4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
     close: '<svg viewBox="0 0 16 16" aria-hidden="true" class="ev-stroke"><path d="m3.5 3.5 9 9M12.5 3.5l-9 9"/></svg>',
 };
+
+// Small, labelled icons supplement text; controls remain readable without them.
+Object.assign(ICON, {
+    auto: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 1 1.7 4.8L15 8l-5.3 2.2L8 15l-1.7-4.8L1 8l5.3-2.2Z"/></svg>',
+    on: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3 3 7-7"/></svg>',
+    off: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>',
+    desktop: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="9" rx="1"/><path d="M8 11v3M5 14h6"/></svg>',
+    tablet: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="1.5" width="10" height="13" rx="1.5"/><path d="M7 12h2"/></svg>',
+    mobile: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="1.5" width="7" height="13" rx="1.5"/><path d="M7 12h2"/></svg>',
+    timer: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="9" r="5.5"/><path d="M6 1h4M8 1v2M8 6v3l2 1"/></svg>',
+    bolt: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m9 1-6 8h4l-1 6 7-9H9Z"/></svg>',
+});
+
+let settingsControlSequence = 0;
 
 export const TURBO = Array.from({ length: 16 }, (_, i) => i + 1);
 export const COMPUTE_LEVELS = [1, 2, 3, 4, 5];
@@ -99,6 +117,15 @@ function numberField(parent, label, initial, onPick) {
     return { select: (value) => { input.value = String(value); }, node: input };
 }
 
+function describeSetting(control, copy, label) {
+    control.setAttribute('aria-label', label);
+    const hint = copy.querySelector('small');
+    if (hint) {
+        hint.id ||= `ev-setting-hint-${++settingsControlSequence}`;
+        control.setAttribute('aria-describedby', hint.id);
+    }
+}
+
 function settingRange(parent, label, description, initial, onPick) {
     const field = el('label', 'ev-setting-row ev-setting-range-row', parent);
     const copy = el('span', 'ev-setting-copy', field);
@@ -118,6 +145,7 @@ function settingRange(parent, label, description, initial, onPick) {
     value.textContent = `${input.value}%`;
     input.oninput = apply;
     input.onchange = apply;
+    describeSetting(input, copy, label);
     return input;
 }
 
@@ -131,8 +159,14 @@ function settingSelect(parent, label, description, options, initial, onPick) {
     button.type = 'button';
     button.setAttribute('aria-haspopup', 'listbox');
     button.setAttribute('aria-expanded', 'false');
-    const menu = el('div', 'ev-setting-menu', picker);
+    button.setAttribute('aria-label', label);
+    describeSetting(button, copy, label);
+    const root = parent.closest('.ev-player');
+    const menu = el('div', 'ev-setting-menu', root || picker);
+    menu.id = `ev-setting-menu-${++settingsControlSequence}`;
+    button.setAttribute('aria-controls', menu.id);
     menu.setAttribute('role', 'listbox');
+    menu.setAttribute('aria-label', label);
     menu.hidden = true;
     let value = String(initial);
     const labels = new Map(options.map(([key, text]) => [String(key), text]));
@@ -143,18 +177,38 @@ function settingSelect(parent, label, description, options, initial, onPick) {
             option.setAttribute('aria-selected', option.dataset.value === value ? 'true' : 'false');
         }
     };
-    let closeTimer = 0;
+    let animation = null;
+    let generation = 0;
     const close = () => {
-        clearTimeout(closeTimer);
-        menu.classList.remove('is-open');
+        if (menu.hidden || menu.dataset.popupState === 'closing') return;
+        const ticket = ++generation;
+        const pose = getComputedStyle(menu);
+        const start = { opacity: pose.opacity, transform: pose.transform };
+        animation?.cancel();
         button.setAttribute('aria-expanded', 'false');
-        closeTimer = setTimeout(() => { menu.hidden = true; }, 190);
+        menu.dataset.popupState = 'closing';
+        animation = menu.animate([start,{opacity:0,transform:'translateY(-4px)'}],
+            {duration:180,easing:'cubic-bezier(.3,0,.3,1)',fill:'both'});
+        animation.finished.then(() => { if (ticket === generation) { menu.hidden = true; menu.classList.remove('is-open'); animation.cancel(); } }).catch(()=>{});
     };
     const open = () => {
-        clearTimeout(closeTimer);
+        ++generation;
+        const pose = getComputedStyle(menu);
+        const start = menu.hidden ? {opacity:0,transform:'translateY(-4px)'} : {opacity:pose.opacity,transform:pose.transform};
+        animation?.cancel();
         menu.hidden = false;
-        requestAnimationFrame(() => menu.classList.add('is-open'));
+        menu.dataset.popupState = 'open';
+        menu.classList.add('is-open');
+        const box = button.getBoundingClientRect(), host = (root || picker).getBoundingClientRect();
+        const width = Math.min(Math.max(box.width, 160), host.width - 16);
+        menu.style.position = 'absolute';
+        menu.style.width = `${width}px`;
+        menu.style.maxHeight = `${Math.max(60, host.height - 24)}px`;
+        menu.style.left = `${Math.max(8, Math.min(box.right - host.left - width, host.width - width - 8))}px`;
+        menu.style.top = `${Math.max(8, Math.min(box.bottom - host.top + 4, host.height - menu.offsetHeight - 8))}px`;
         button.setAttribute('aria-expanded', 'true');
+        animation = menu.animate([start,{opacity:1,transform:'translateY(0)'}],
+            {duration:210,easing:'cubic-bezier(.25,.8,.25,1)',fill:'both'});
     };
     for (const [key, text] of options) {
         const option = el('button', 'ev-setting-option', menu);
@@ -174,15 +228,112 @@ function settingSelect(parent, label, description, options, initial, onPick) {
         get: () => value,
         set: (next) => { value = String(next); paint(); },
     });
-    button.onclick = () => (menu.hidden ? open() : close());
+    button.onclick = () => (menu.hidden || menu.dataset.popupState === 'closing' ? open() : close());
     picker.addEventListener('focusout', () => setTimeout(() => {
-        if (!picker.contains(document.activeElement)) close();
+        if (!picker.contains(document.activeElement) && !menu.contains(document.activeElement)) close();
     }, 0));
-    picker.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape') { close(); button.focus(); }
+    (root || picker).addEventListener('pointerdown', event => { if (!picker.contains(event.target) && !menu.contains(event.target)) close(); });
+    menu.addEventListener('focusout', () => setTimeout(() => { if (!menu.contains(document.activeElement) && !picker.contains(document.activeElement)) close(); }, 0));
+    (root || picker).addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && !menu.hidden) { event.preventDefault(); event.stopPropagation(); close(); button.focus(); }
     });
     paint();
     return button;
+}
+
+/** Direct choices use real radios: arrow keys, labels and checked state are native. */
+// Geometry follows the chosen cell, including the full-width automatic row.
+// The marker never participates in layout, so resizing cannot move the controls.
+function movingChoice(container, options, isSelected) {
+    container.classList.add('ev-moving-choices');
+    const marker = el('span', 'ev-selection-indicator', container);
+    marker.setAttribute('aria-hidden', 'true');
+    marker.hidden = true;
+    let frame = 0, disposed = false;
+    const sync = (animate = true) => {
+        if (disposed) return;
+        const selected = options.find(isSelected);
+        if (!selected || !selected.offsetWidth || !selected.offsetHeight) return;
+        const first = marker.hidden;
+        cancelAnimationFrame(frame);
+        marker.style.transition = first || !animate ? 'none' : '';
+        marker.style.width = `${selected.offsetWidth}px`;
+        marker.style.height = `${selected.offsetHeight}px`;
+        marker.style.transform = `translate(${selected.offsetLeft}px,${selected.offsetTop}px)`;
+        marker.hidden = false;
+        if (first || !animate) frame = requestAnimationFrame(() => { marker.style.transition = ''; });
+    };
+    const observer = new ResizeObserver(() => sync(false));
+    observer.observe(container);
+    container._evSelectionSync = sync;
+    sync(false);
+    return {
+        sync,
+        dispose() {
+            disposed = true; cancelAnimationFrame(frame); observer.disconnect();
+            delete container._evSelectionSync; marker.remove();
+        },
+    };
+}
+
+function settingSegments(parent, label, description, options, initial, onPick) {
+    const field = el('div', 'ev-setting-row ev-setting-stacked', parent);
+    const copy = el('div', 'ev-setting-copy', field);
+    const id = `ev-setting-${++settingsControlSequence}`;
+    const title = el('strong', '', copy);
+    title.id = `${id}-label`;
+    title.textContent = label;
+    const hint = el('small', '', copy);
+    hint.id = `${id}-hint`;
+    hint.textContent = description;
+    const group = el('div', 'ev-segments', field);
+    group.setAttribute('role', 'radiogroup');
+    group.setAttribute('aria-labelledby', title.id);
+    group.setAttribute('aria-describedby', hint.id);
+    group.style.setProperty('--ev-segment-count', String(options.length));
+    const inputs = [];
+    for (const [key, text, icon] of options) {
+        const option = el('label', 'ev-segment', group);
+        const input = el('input', 'ev-segment-input', option);
+        input.type = 'radio';
+        input.autocomplete = 'off';
+        input.name = id;
+        input.value = String(key);
+        input.checked = String(key) === String(initial);
+        const face = el('span', 'ev-segment-face', option);
+        if (icon) el('span', 'ev-segment-icon', face).innerHTML = icon;
+        el('span', '', face).textContent = text;
+        input.addEventListener('change', () => { if (input.checked) { group.style.setProperty('--ev-selected-index', String(inputs.indexOf(input))); onPick(input.value); group._evSelectionSync?.(); } });
+        inputs.push(input);
+    }
+    Object.defineProperty(group, 'value', {
+        get: () => inputs.find((input) => input.checked)?.value ?? '',
+        set: (next) => { for (const input of inputs) input.checked = input.value === String(next); group.style.setProperty('--ev-selected-index', String(Math.max(0, inputs.findIndex(input => input.checked)))); group._evSelectionSync?.(); },
+    });
+    group.style.setProperty('--ev-selected-index', String(Math.max(0, inputs.findIndex(input => input.checked))));
+    return group;
+}
+
+function settingNumber(parent, label, description, initial, onPick) {
+    const field = el('label', 'ev-setting-row', parent);
+    const copy = el('span', 'ev-setting-copy', field);
+    el('strong', '', copy).textContent = label;
+    el('small', '', copy).textContent = description;
+    const control = el('span', 'ev-setting-number', field);
+    const input = el('input', 'ev-number-input', control);
+    input.type = 'number';
+    input.min = '1';
+    input.max = '16';
+    input.step = '1';
+    input.value = String(initial);
+    input.setAttribute('aria-label', label);
+    describeSetting(input, copy, label);
+    input.addEventListener('change', () => {
+        const value = Math.max(1, Math.min(16, Math.round(Number(input.value) || 1)));
+        input.value = String(value);
+        onPick(value);
+    });
+    return input;
 }
 
 function settingToggle(parent, label, description, checked, onPick) {
@@ -192,24 +343,40 @@ function settingToggle(parent, label, description, checked, onPick) {
     if (description) el('small', '', copy).textContent = description;
     const input = el('input', 'ev-setting-check', field);
     input.type = 'checkbox';
+    input.autocomplete = 'off';
     input.checked = checked;
     const visual = el('span', 'ev-switch', field);
     input.onchange = () => onPick(input.checked);
     visual.setAttribute('aria-hidden', 'true');
+    describeSetting(input, copy, label);
     return input;
 }
 
-export function recommendedComputeLevel(analysis) {
+export function recommendedComputeLevel(analysis, program = null) {
     const m = analysis?.metrics || {};
     const peak = Math.max(Number(m.tickCost) || 0, Number(m.startCost) || 0);
     const pen = Number(m.penPerTick) || 0;
     const fill = Number(m.fillPerTick) || 0;
     const objects = Number(m.objects) || 0;
     if (isExtremeComputeWork(analysis)) return 5;
+    // Recursive scans have no finite expansion count. A handful of pen ops
+    // can still emit hundreds of thousands of pixels after function re-entry.
+    const recursiveRenderer = m.recursive && (pen > 0 || fill > 0)
+        && Number(m.sourceWork?.nodes ?? m.blocks) >= 1000
+        && Number(m.sourceWork?.functions ?? m.functions) >= 4;
+    const certifiedScan = (program?.progressiveScanFunctions?.length || 0) > 0;
+
     // A 12k-face OBJ viewer belongs in the heavy band, not the emergency
     // ceiling.  Pen/fill volume catches data-driven renderers whose compact
     // block source understates the work performed after list expansion.
     if (pen >= 2_000 || fill >= 1_000 || peak >= 1_000_000) return 4;
+    const work=m.sourceWork || {};
+    const numericRenderer=work.drawingSites>0 && (work.maxLoopDepth>0 || m.recursive) && work.numericOps>=12;
+    const bulkLists=work.listReads>=3 && work.referencedListItems>=5000;
+    if (numericRenderer && work.numericOps>=24 && work.referencedListItems>=30000 && bulkLists) return 4;
+    if (recursiveRenderer || certifiedScan || (numericRenderer
+        && (bulkLists || (work.numericOps>=60 && (work.maxLoopDepth>=2 || m.recursive))))) return 3;
+    if (numericRenderer && (work.maxLoopDepth>=2 || m.recursive)) return 2;
     // Large generated sprite/physics programs can look huge to the static
     // expander while their hot functions are handled by the native tier. Do
     // not turn a few-sprite, non-pen work into a level-4 recommendation solely
@@ -229,6 +396,33 @@ export function isExtremeComputeWork(analysis) {
     return peak >= 2_000_000 && (Boolean(m.recursive) || Boolean(m.analysisTruncated));
 }
 
+function requestVersionCheck() {
+    if (typeof window === 'undefined' || !location?.origin || location.origin === 'null') {
+        return Promise.resolve({ required: false });
+    }
+    return new Promise((resolve) => {
+        const id = `vc${Date.now()}${Math.random()}`;
+        let done = false;
+        const finish = (result) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            window.removeEventListener('message', onReply);
+            resolve(result || { required: false });
+        };
+        const onReply = (event) => {
+            if (event.source !== window || event.origin !== location.origin) return;
+            const data = event.data;
+            if (data?.__eniwanvm === 'version-check-answer' && data.id === id) {
+                finish(data.result);
+            }
+        };
+        const timer = setTimeout(() => finish({ required: false }), 2500);
+        window.addEventListener('message', onReply);
+        window.postMessage({ __eniwanvm: 'version-check-ask', id }, location.origin);
+    });
+}
+
 /**
  * @param {HTMLElement} host 가로챈 iframe 바로 뒤에 꽂힌 자리
  * @param {string} projectId
@@ -237,7 +431,54 @@ export function isExtremeComputeWork(analysis) {
  * @param {(reason:string)=>void} onFallback 관문이 막았을 때 — 호출자가 원본으로 돌린다
  */
 export function mountPlayer(host, projectId, groupId, settings, onFallback) {
+    let updateBlocked = false;
+    const versionCheckPromise = requestVersionCheck();
     const root = el('div', 'ev-player is-idle', host);
+    const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const layerTransitions = new Map();
+    // The logical state changes immediately. Only the presentation continues fading out.
+    function transitionLayer(layer, visible, card = null, blur = false, replay = false) {
+        const previous = layerTransitions.get(layer);
+        if (previous?.visible === visible && !replay) return;
+        const interrupted = previous?.animations.some(animation => animation.playState === 'running');
+        const opacity = interrupted || replay ? getComputedStyle(layer).opacity : (visible ? '0' : '1');
+        const transform = interrupted ? getComputedStyle(card || layer).transform : null;
+        const oldBlur = interrupted || replay ? getComputedStyle(layer).backdropFilter : null;
+        previous?.animations.forEach(animation => animation.cancel());
+        const state = { visible, animations: [] };
+        layerTransitions.set(layer, state);
+        const wasHidden = layer.hidden;
+        layer.hidden = !visible;
+        layer.classList.toggle('is-leaving', !visible);
+        if (reducedMotion() || (!visible && wasHidden && !interrupted)) {
+            layer.classList.remove('is-leaving');
+            return;
+        }
+        const timing = { duration: visible ? 340 : 220, easing: visible ? 'cubic-bezier(.16,1,.3,1)' : 'cubic-bezier(.4,0,.8,.4)', fill: 'both' };
+        const from = { opacity };
+        const to = { opacity: visible ? '1' : '0' };
+        if (!card) {
+            from.transform = transform && transform !== 'none' ? transform : (visible ? 'translateY(-8px)' : 'translateY(0)');
+            to.transform = visible ? 'translateY(0)' : 'translateY(6px)';
+        }
+        if (blur) {
+            from.backdropFilter = oldBlur && oldBlur !== 'none' ? oldBlur : `blur(${visible ? 0 : 8}px)`;
+            to.backdropFilter = `blur(${visible ? 8 : 0}px)`;
+        }
+        state.animations.push(layer.animate([from, to], timing));
+        if (card) state.animations.push(card.animate([
+            { opacity: replay ? '0' : opacity, transform: replay ? 'translateY(16px) scale(.98)' : transform && transform !== 'none' ? transform : (visible ? 'translateY(16px) scale(.98)' : 'translateY(0) scale(1)') },
+            { opacity: visible ? '1' : '0', transform: visible ? 'translateY(0) scale(1)' : 'translateY(12px) scale(.985)' },
+        ], timing));
+        Promise.all(state.animations.map(animation => animation.finished)).then(() => {
+            if (layerTransitions.get(layer) !== state) return;
+            layer.classList.remove('is-leaving');
+            layer.hidden = !visible;
+            state.animations.forEach(animation => animation.cancel());
+            state.animations = [];
+        }).catch(() => { /* A newer transition owns the layer after interruption. */ });
+    }
+
 
     // 페이지의 뷰 코드는 자기 컨테이너에서 이벤트를 받아 화면을 다시 그린다. 우리
     // 콘솔의 클릭이 거기까지 올라가면 무대가 통째로 갈아 끼워지고 실행기가 처음부터
@@ -252,6 +493,23 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     ]) {
         root.addEventListener(type, (e) => e.stopPropagation());
     }
+
+    root.addEventListener('wheel', (event) => {
+        if (event.ctrlKey || event.metaKey) return; // Keep browser zoom available.
+        event.preventDefault();
+        let node = event.target instanceof Element ? event.target : null;
+        const unit = event.deltaMode === 1 ? 20 : event.deltaMode === 2 ? root.clientHeight : 1;
+        while (node && node !== root) {
+            const css = getComputedStyle(node);
+            const y = /auto|scroll/.test(css.overflowY) && node.scrollHeight > node.clientHeight;
+            const x = /auto|scroll/.test(css.overflowX) && node.scrollWidth > node.clientWidth;
+            if (y || x) {
+                node.scrollBy({ top: y ? event.deltaY * unit : 0, left: x ? event.deltaX * unit : 0, behavior: 'instant' });
+                break;
+            }
+            node = node.parentElement;
+        }
+    }, { passive: false });
 
     const stageWrap = el('div', 'ev-stage-wrap', root);
     // 키는 무대가 포커스를 가진 동안만 작품 것이다. 페이지에는 자기 입력칸이 있다.
@@ -275,7 +533,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     const hud = el('div', 'ev-hud', stageWrap);
     const tierChip = el('span', 'ev-chip', hud);
     tierChip.textContent = `Dorongi v${DORONGI_VERSION}`;
-    root.dataset.eniwanvmBuild = DORONGI_VERSION;
+    root.dataset.eniwanvmBuild = `${DORONGI_VERSION}+${DORONGI_BUILD}`;
     const fpsPill = el('span', 'ev-fps', hud);
     fpsPill.textContent = '—';
 
@@ -285,29 +543,37 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     const coverLogo = el('img', 'ev-cover-logo', coverCard);
     coverLogo.src = new URL('../Dorongi.png', import.meta.url).href;
     coverLogo.alt = 'Dorongi';
-    const coverTitle = el('h2', 'ev-cover-title', coverCard);
-    coverTitle.textContent = 'Dorongi로 실행';
     const coverDescription = el('p', 'ev-cover-description', coverCard);
     coverDescription.textContent = '엔트리 작품을 더 빠르고 안정적으로 실행합니다.';
     const coverLine = el('p', 'ev-cover-line', coverCard);
     coverLine.textContent = '작품을 불러오는 중…';
+    const coverUpdate = el('div', 'ev-cover-update', coverCard);
+    coverUpdate.hidden = true;
+    const coverUpdateTitle = el('strong', 'ev-cover-update-title', coverUpdate);
+    const coverUpdateBody = el('p', 'ev-cover-update-body', coverUpdate);
+    const coverUpdateLink = el('a', 'ev-cover-update-link', coverUpdate);
+    coverUpdateLink.target = '_blank';
+    coverUpdateLink.rel = 'noreferrer';
+    coverUpdateLink.textContent = '새 버전으로 업데이트';
+    coverUpdateLink.hidden = true;
     const coverStats = el('div', 'ev-cover-stats', coverCard);
     const coverNotice = el('div', 'ev-cover-notices', coverCard);
     coverNotice.hidden = true;
+    const coverAlert = el('button', 'ev-cover-alert', coverCard);
+    coverAlert.type = 'button';
+    coverAlert.hidden = true;
     const coverOptions = el('div', 'ev-cover-options', coverCard);
-    const goButton = el('button', 'ev-go', coverCard);
+    const coverFooter = el('div', 'ev-cover-footer', coverCard);
+    const goButton = el('button', 'ev-go', coverFooter);
     goButton.type = 'button';
     goButton.hidden = true;
-    goButton.innerHTML = `${ICON.play}<span>Dorongi로 실행</span>`;
-    const coverQuick = el('div', 'ev-cover-quick', coverCard);
+    goButton.innerHTML = `${ICON.play}<span>실행</span>`;
+    const coverQuick = el('div', 'ev-cover-quick', coverFooter);
     coverQuick.hidden = true;
     const coverBoost = el('button', 'ev-cover-quick-button', coverQuick);
     coverBoost.type = 'button';
     coverBoost.setAttribute('role', 'switch');
-    const coverOrigin = el('button', 'ev-cover-quick-button', coverQuick);
-    coverOrigin.type = 'button';
-    coverOrigin.textContent = '원본으로 실행';
-    const coverSettings = el('button', 'ev-cover-settings', coverCard);
+    const coverSettings = el('button', 'ev-cover-settings', coverFooter);
     coverSettings.type = 'button';
     coverSettings.disabled = true;
     coverSettings.innerHTML = `${ICON.settings}<span>설정</span>`;
@@ -320,15 +586,13 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     pauseLogo.alt = 'Dorongi';
     const pauseTitle = el('div', 'ev-pause-title', pauseCard);
     pauseTitle.textContent = '일시정지됨';
-    const pauseDesc = el('div', 'ev-pause-desc', pauseCard);
-    pauseDesc.textContent = '화면을 클릭하거나 실행 버튼을 눌러 계속';
     const resumeFromPause = (event) => {
         if (event) {
             event.preventDefault();
             event.stopPropagation();
         }
         if (!runtime || !booted) return;
-        if (stopped) return;
+        if (stopped) { stopButton.click(); return; }
         startWork();
     };
     pauseOverlay.addEventListener('pointerdown', resumeFromPause);
@@ -350,12 +614,15 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     const volumeIcon = iconButton(volumeControl, 'ev-volume-icon', '음량 조절', ICON.sound);
     const volumePopover = el('div', 'ev-volume-popover', volumeControl);
     volumePopover.hidden = true;
-    const volumeInput = el('input', 'ev-volume-input', volumePopover);
+ const volumeSlider = el('div', 'ev-volume-slider', volumePopover);
+ const volumeInput = el('input', 'ev-volume-input', volumeSlider);
     volumeInput.type = 'range';
     volumeInput.min = '0';
     volumeInput.max = '100';
     volumeInput.step = '1';
     volumeInput.setAttribute('aria-label', '음량');
+ const volumeValue = el('output', 'ev-volume-value', volumeSlider);
+ volumeValue.setAttribute('aria-hidden', 'true');
     const fullButton = iconButton(dockRight, 'ev-full', '전체화면', ICON.full);
     const settingsButton = iconButton(dockRight, 'ev-settings', '설정', ICON.settings);
 
@@ -366,10 +633,12 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     let disposed = false;
     let booted = false;
     let stopped = false;
+    let loadGeneration = 0;
     let lastStats = null;
     let computeSelect = null;
     let speedSelect = null;
     let coverCompute = null;
+    let coverTierSelection = null;
     let coverTurbo = null;
     let coverDororong = null;
     let settingsDororong = null;
@@ -377,6 +646,19 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     let tableMonitors = [];
     let autoOverloadSamples = 0;
     let autoSevereSamples = 0;
+    let previousPressureOverruns = 0;
+    let launchWarning = null;
+    const pressureWarning = el('button','ev-pressure-warning',dockRight);
+    pressureWarning.type = 'button'; pressureWarning.hidden = true;
+    pressureWarning.textContent = '계산 지연 · 설정';
+    pressureWarning.onclick = () => openSettings(executionSettings,settingsCompute.closest('.ev-setting-row'));
+    function resetPressureWarning() {
+        autoOverloadSamples = 0;
+        autoSevereSamples = 0;
+        previousPressureOverruns = Number(runtime?.vm?.stats.overruns) || 0;
+        pressureWarning.hidden = true;
+    }
+
     const bubbleNodes = new Map();
     const textNodes = new Map();
 
@@ -399,9 +681,9 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         renderMode: ['auto', '60', '120', 'max'].includes(settings.renderMode)
             ? settings.renderMode : 'auto',
         renderQuality: ['auto', '1', '0.75', '0.5'].includes(settings.renderQuality)
-            ? settings.renderQuality : 'auto',
+            ? settings.renderQuality : '1',
         tessMode: ['auto', 'on', 'off'].includes(settings.tessMode) ? settings.tessMode : 'auto',
-        dutMode: settings.dutMode === true,
+        dutMode: ['auto', 'on', 'off'].includes(settings.dutMode) ? settings.dutMode : settings.dutMode === true ? 'on' : settings.dutMode === false ? 'off' : 'auto',
         dororongMode: settings.dororongMode === true,
         axolotlMode: settings.axolotlMode === true,
         diagnostics: settings.diagnostics === true,
@@ -433,7 +715,9 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             input.closest('label')?.classList.toggle('is-auto', automatic);
         }
     };
-    const persistSettings = () => window.postMessage({
+    const persistSettings = () => {
+        updateSettingsSummary();
+        window.postMessage({
         __eniwanvm: 'settings-save',
         settings: {
             computeLevel: current.computeSetting,
@@ -448,68 +732,276 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             dutMode: current.dutMode,
             dororongMode: current.dororongMode,
             axolotlMode: current.axolotlMode,
+            preserveLoopYield: current.preserveLoopYield === true,
             diagnostics: current.diagnostics,
             volume: current.volume,
         },
-    }, location.origin);
+        }, location.origin);
+    };
 
     const settingsShade = el('div', 'ev-settings-shade', stageWrap);
     settingsShade.hidden = true;
     const settingsPanel = el('aside', 'ev-settings-panel', settingsShade);
+    settingsPanel.setAttribute('role', 'dialog');
+    settingsPanel.setAttribute('aria-modal', 'true');
     settingsPanel.setAttribute('aria-label', 'Dorongi 설정');
     const settingsHead = el('header', 'ev-settings-head', settingsPanel);
-    const settingsHeading = el('div', '', settingsHead);
-    el('h3', '', settingsHeading).textContent = '설정';
-    el('p', '', settingsHeading).textContent = '작품의 실행 환경과 화면 출력을 조절합니다.';
+    const settingsHeading = el('div', 'ev-settings-heading', settingsHead);
+    const settingsTitle = el('h3', '', settingsHeading);
+    const overviewToggle = el('button', 'ev-overview-toggle', settingsTitle);
+    overviewToggle.type = 'button';
+    let overviewMotionTimer = 0;
+    overviewToggle.innerHTML = `<span>설정</span>${CHEVRON}`;
+    overviewToggle.setAttribute('aria-expanded', 'true');
+    overviewToggle.setAttribute('aria-label', '설정 요약 접기');
+    const overviewContent = el('div', 'ev-overview-content', settingsHeading);
+    overviewContent.id = `ev-overview-${++settingsControlSequence}`;
+    overviewToggle.setAttribute('aria-controls', overviewContent.id);
+    const overviewInner = el('div', 'ev-overview-inner', overviewContent);
+    overviewToggle.onclick = () => {
+        const collapsed = overviewToggle.getAttribute('aria-expanded') === 'true';
+        overviewToggle.setAttribute('aria-expanded', String(!collapsed));
+        overviewToggle.setAttribute('aria-label', collapsed ? '설정 요약 펼치기' : '설정 요약 접기');
+        overviewContent.dataset.collapsed = String(collapsed);
+        overviewContent.setAttribute('aria-hidden', String(collapsed));
+        overviewInner.inert = collapsed;
+        clearTimeout(overviewMotionTimer);
+        if (!reducedMotion()) {
+            overviewContent.dataset.animating = '1';
+            overviewMotionTimer = setTimeout(() => { delete overviewContent.dataset.animating; }, 300);
+        } else delete overviewContent.dataset.animating;
+    };
+    overviewContent.addEventListener('transitionend', event => {
+        if (event.target === overviewContent && event.propertyName === 'grid-template-rows') {
+            clearTimeout(overviewMotionTimer); delete overviewContent.dataset.animating;
+        }
+    });
+    const settingsSummary = el('div', 'ev-settings-current', overviewInner);
+    const summaryPrimary = el('div', 'ev-settings-overview', settingsSummary);
+    const summaryValues = ['연산', '배속', '처리 방식'].map(label => {
+        const item = el('button', 'ev-summary-metric', summaryPrimary);
+        item.type = 'button'; item.dataset.label = label;
+        item.title = `${label} 설정으로 이동`;
+        el('span', '', item).textContent = label;
+        const value = el('strong', 'ev-summary-value', item);
+        el('span', 'ev-summary-count', value);
+        return value;
+    });
+    const environmentOverview = el('div', 'ev-environment-overview', settingsSummary);
+    const environmentToggle = el('button', 'ev-environment-toggle', environmentOverview);
+    environmentToggle.type = 'button';
+    environmentToggle.innerHTML = `<span>실행 환경</span><span class="ev-environment-caption">가속 · 호환 · 기기</span>${CHEVRON}`;
+    environmentToggle.setAttribute('aria-expanded', 'false');
+    environmentToggle.setAttribute('aria-label', '실행 환경 요약 펼치기');
+    const environmentContent = el('div', 'ev-environment-content', environmentOverview);
+    environmentContent.id = `ev-environment-${++settingsControlSequence}`;
+    environmentContent.dataset.collapsed = 'true';
+    environmentContent.setAttribute('aria-hidden', 'true');
+    environmentToggle.setAttribute('aria-controls', environmentContent.id);
+    const environmentInner = el('div', 'ev-environment-inner', environmentContent);
+    environmentInner.inert = true;
+    environmentToggle.onclick = () => {
+        const expanded = environmentToggle.getAttribute('aria-expanded') !== 'true';
+        environmentToggle.setAttribute('aria-expanded', String(expanded));
+        environmentToggle.setAttribute('aria-label', `실행 환경 요약 ${expanded ? '접기' : '펼치기'}`);
+        environmentContent.dataset.collapsed = String(!expanded);
+        environmentContent.setAttribute('aria-hidden', String(!expanded));
+        environmentInner.inert = !expanded;
+    };
+    const summaryEnvironment = el('div', 'ev-settings-modes', environmentInner);
+    const summaryModes = el('div', 'ev-mode-badges', summaryEnvironment);
+  summaryModes.setAttribute('aria-label', '실행 가속과 호환 설정');
+    const summaryCompatibility = el('div', 'ev-compatibility-badges', summaryEnvironment);
+    summaryCompatibility.setAttribute('aria-label', '호환 환경');
+    const summaryReported = el('div', 'ev-reported-badges', summaryEnvironment);
+  summaryReported.setAttribute('aria-label', '작품에 전달하는 환경');
+    const summaryDororong = el('button', '', summaryModes);
+    const summaryAxolotl = el('button', '', summaryModes);
+    const summaryTess = el('button', '', summaryCompatibility);
+    const summaryDut = el('button', '', summaryCompatibility);
+ const summaryBoost = el('button', '', summaryReported);
+ const summaryDevice = el('button', '', summaryReported);
+ const summaryTouch = el('button', '', summaryReported);
+    for (const button of [summaryDororong, summaryAxolotl, summaryTess, summaryDut, summaryBoost, summaryDevice, summaryTouch]) button.type = 'button';
+    const makeSummaryBadge = ([button, label]) => {
+        button.dataset.label = label;
+        el('span', 'ev-badge-label', button).textContent = `${label} `;
+        const value = el(label === '터치' ? 'strong' : 'span', 'ev-summary-value', button);
+        el('span', 'ev-summary-count', value);
+        return value;
+    };
+    const modeSummaryValues = [
+        [summaryDororong, '도로롱'], [summaryAxolotl, 'AXOLOTL'],
+        [summaryTess, 'TessVM'], [summaryDut, 'DutScript'],
+    ].map(makeSummaryBadge);
+    const reportedSummaryValues = [
+        [summaryBoost, '부스트'], [summaryDevice, '기기'], [summaryTouch, '터치'],
+    ].map(makeSummaryBadge);
+
+    for (const [row, label] of [[summaryModes, '가속'], [summaryCompatibility, '호환 환경'], [summaryReported, '환경 인식']]) {
+        const caption = el('span', 'ev-summary-label'); caption.textContent = label; row.prepend(caption);
+    }
+
     const settingsClose = iconButton(settingsHead, 'ev-settings-close', '설정 닫기', ICON.close);
+    settingsClose.style.order = '1';
+    settingsHead.prepend(settingsClose);
+    const searchLabel = el('label', 'ev-settings-search');
+    const searchLabelText = el('span', 'ev-sr-only', searchLabel);
+    searchLabelText.textContent = '설정 검색';
+    const settingsSearch = el('input', '', searchLabel);
+    settingsSearch.type = 'search';
+    settingsSearch.placeholder = '설정 찾기 · 배속, 터치, 호환성…';
+    const settingsNav = el('nav', 'ev-settings-nav');
+    settingsNav.setAttribute('aria-label', '설정 카테고리 바로가기');
     const settingsBody = el('div', 'ev-settings-body', settingsPanel);
+    const settingsEmpty = el('p', 'ev-settings-empty', settingsBody);
+    settingsEmpty.textContent = '일치하는 설정이 없습니다. 다른 검색어를 입력해 보세요.';
+    settingsEmpty.setAttribute('role', 'status');
+    settingsEmpty.hidden = true;
+
+    function isDutEnvironmentActive() {
+        return current.dutMode === 'on' || (current.dutMode === 'auto' && Boolean(runtime?.program?.usesDutScript || runtime?.program?.hasDutCapabilityProbe || runtime?.program?.dutStartupImageProbes?.length));
+    }
+
+    function applyDutEnvironment() {
+        const program = runtime?.program;
+        const probeOnly = current.dutMode === 'auto' && Boolean(program?.dutStartupImageProbes?.length)
+            && !program?.usesDutScript && !program?.hasDutCapabilityProbe;
+        runtime?.setDutCompatibility(isDutEnvironmentActive(), probeOnly);
+    }
+
+    function updateSummaryValue(node, value) {
+        const text = node.firstElementChild;
+        if (text.textContent === value) return;
+        const previous = text.textContent;
+        node._evCountAnimations?.forEach(animation => animation.cancel());
+        delete node.dataset.previous;
+        text.textContent = value;
+        const button = node.parentElement;
+        button.setAttribute('aria-label', button.classList.contains('ev-summary-metric')
+            ? `${button.dataset.label}: ${value}. 설정으로 이동` : `${button.dataset.label} ${value}`);
+        if (!previous || settingsShade.hidden || node.closest('[inert]') || reducedMotion()) return;
+        node.dataset.previous = previous;
+        const leave = node.animate([
+            {opacity:1,transform:'translateY(0)'},
+            {opacity:0,transform:'translateY(7px)'},
+        ], {duration:220,easing:'cubic-bezier(.3,0,.6,1)',fill:'forwards',pseudoElement:'::before'});
+        const enter = text.animate([
+            {opacity:0,transform:'translateY(-8px)',offset:0},
+            {opacity:1,transform:'translateY(1px)',offset:.75},
+            {opacity:1,transform:'translateY(0)',offset:1},
+        ], {duration:300,easing:'cubic-bezier(.22,.75,.3,1)'});
+        node._evCountAnimations = [leave, enter];
+        Promise.all([leave.finished, enter.finished]).then(() => {
+            if (node._evCountAnimations?.[1] !== enter) return;
+            delete node.dataset.previous; node._evCountAnimations = null;
+            leave.cancel(); enter.cancel();
+        }).catch(()=>{});
+    }
+
+    function updateRecommendedBorders() {
+        const recommended = recommendedComputeLevel(runtime?.analysis, runtime?.program);
+        const automatic = current.computeSetting === 0;
+        for (const option of settingsCompute.querySelectorAll('.ev-segment')) {
+            option.classList.toggle('is-recommended', automatic && option.querySelector('input').value === String(recommended));
+        }
+        for (const button of coverOptions.querySelectorAll('.ev-cover-tier')) {
+            button.classList.toggle('is-recommended', automatic && button.dataset.value === String(recommended));
+        }
+    }
+
+    function updateSettingsSummary() {
+        updateSummaryValue(summaryValues[0], `${current.computeLevel}단계`);
+        updateSummaryValue(summaryValues[1], `${current.turbo}배`);
+        updateSummaryValue(summaryValues[2], current.preserveLoopYield ? '틱 단위' : '연속');
+        updateRecommendedBorders();
+        updateSummaryValue(modeSummaryValues[0], isDororongActive() ? '켜짐' : '꺼짐');
+        summaryDororong.classList.toggle('is-on', isDororongActive());
+        updateSummaryValue(modeSummaryValues[1], current.axolotlMode ? '켜짐' : '꺼짐');
+        summaryAxolotl.classList.toggle('is-on', current.axolotlMode);
+        const tessActive = current.tessMode === 'on' || (current.tessMode === 'auto' && runtime?.program?.usesTessVM);
+        updateSummaryValue(modeSummaryValues[2], tessActive ? '켜짐' : '꺼짐');
+        updateSummaryValue(modeSummaryValues[3], isDutEnvironmentActive() ? '켜짐' : '꺼짐');
+        summaryTess.classList.toggle('is-on', Boolean(tessActive));
+        summaryDut.classList.toggle('is-on', isDutEnvironmentActive());
+        summaryTess.title = `TessVM 호환 환경: ${tessActive ? '적용 중' : '미적용'} · 눌러서 설정`;
+        summaryDut.title = `DutScript 호환 환경: ${isDutEnvironmentActive() ? '적용 중' : '미적용'} · 눌러서 설정`;
+ const reported = resolvedEnvironment();
+ updateSummaryValue(reportedSummaryValues[0], reported.boostMode ? '켜짐' : '꺼짐');
+    summaryBoost.classList.toggle('is-on', reported.boostMode);
+ updateSummaryValue(reportedSummaryValues[1], {desktop:'PC',tablet:'태블릿',mobile:'스마트폰'}[reported.deviceType] || reported.deviceType);
+ updateSummaryValue(reportedSummaryValues[2], reported.touchSupported ? '가능' : '불가');
+ for (const badge of [summaryBoost, summaryDevice, summaryTouch]) badge.title = '작품에 전달하는 환경 · 눌러서 설정';
+        for (const [control, automatic, detected] of [
+            [deviceModeSelect, current.deviceMode === 'auto', detectedDevice],
+            [touchModeSelect, current.touchMode === 'auto', detectedTouch ? 'on' : 'off'],
+            [tessModeSelect, current.tessMode === 'auto', tessActive ? 'on' : 'off'],
+            [dutModeSelect, current.dutMode === 'auto', isDutEnvironmentActive() ? 'on' : 'off'],
+        ]) for (const option of control.querySelectorAll('.ev-segment')) {
+            option.classList.toggle('is-detected', automatic && option.querySelector('input').value === detected);
+        }
+
+    }
+
 
     const settingsSections = [];
-    function settingsSection(title, description, open = false) {
-        const details = el('details', 'ev-settings-section', settingsBody);
-        details.open = open;
-        settingsSections.push(details);
-        const summary = el('summary', '', details);
-        el('strong', '', summary).textContent = title;
-        if (description) el('small', '', summary).textContent = description;
-        const group = el('div', 'ev-settings-group', details);
-        summary.addEventListener('click', (event) => {
+    function settingsSection(title,description,open=false) {
+        const details=el('details','ev-settings-section',settingsBody);
+        details.open=open;settingsSections.push(details);
+        const summary=el('summary','',details);
+        el('strong','',summary).textContent=title;
+        if(description)el('small','',summary).textContent=description;
+        summary.insertAdjacentHTML('beforeend',CHEVRON);
+        summary.setAttribute('aria-expanded',String(open));
+        const group=el('div','ev-settings-group',details);
+        let requestedOpen=open,animation=null;
+        details._evSetOpen=visible=>{
+            animation?.cancel();animation=null;requestedOpen=visible;
+            delete details.dataset.animating;details.open=visible;summary.setAttribute('aria-expanded',String(visible));
+        };
+        summary.addEventListener('click',event=>{
             event.preventDefault();
-            if (details.dataset.animating === '1') return;
-            const opening = !details.open;
-            if (opening) details.open = true;
-            details.dataset.animating = '1';
-            const height = group.scrollHeight;
-            const animation = group.animate(
-                opening
-                    ? [{ height: '0px', opacity: 0 }, { height: `${height}px`, opacity: 1 }]
-                    : [{ height: `${height}px`, opacity: 1 }, { height: '0px', opacity: 0 }],
-                { duration: 260, easing: 'cubic-bezier(.2,.8,.2,1)' },
-            );
-            animation.onfinish = () => {
-                if (!opening) details.open = false;
-                delete details.dataset.animating;
-            };
+            const currentHeight=details.open?group.getBoundingClientRect().height:0;
+            const style = getComputedStyle(group);
+            const currentPadding=details.open?style.paddingBottom:'0px';
+            const currentOpacity=details.open?style.opacity:'0';
+            const currentTransform=details.open?style.transform:'translateY(-3px)';
+            animation?.cancel();
+            requestedOpen=!requestedOpen;
+            if(reducedMotion()){details._evSetOpen(requestedOpen);return;}
+            details.open=true;details.dataset.animating='1';
+            summary.setAttribute('aria-expanded',String(requestedOpen));
+            const current=group.animate([
+                {height:`${currentHeight}px`,paddingBottom:currentPadding,opacity:currentOpacity,transform:currentTransform},
+                {height:requestedOpen?`${group.scrollHeight}px`:'0px',paddingBottom:requestedOpen?'11px':'0px',opacity:requestedOpen?1:0,transform:requestedOpen?'translateY(0)':'translateY(-3px)'},
+            ],{duration:220,easing:'cubic-bezier(.22,1,.36,1)',fill:'both'});
+            animation=current;
+            current.finished.then(()=>{
+                if(animation!==current)return;
+                details.open=requestedOpen;delete details.dataset.animating;
+                current.cancel();animation=null;
+            }).catch(()=>{});
         });
         return group;
     }
 
-    const executionSettings = settingsSection('실행', '성능 프로필과 실행 속도', true);
-    const settingsCompute = settingSelect(executionSettings, '성능 프로필',
-        '모든 단계가 같은 고속 엔진을 사용하며, 단계가 높을수록 처리량과 캐시 한도가 커집니다.',
+    const executionSettings = settingsSection('실행', '연산 단계 · 배속 · 처리 방식', true);
+    const settingsCompute = settingSegments(executionSettings, '연산 단계',
+        '자동은 작품에 맞는 단계를 선택해요. 높은 단계는 더 많은 연산과 캐시를 허용해요.',
         [['0', '자동 추천'], ...COMPUTE_LEVELS.map((v) => [String(v), `${v}단계`])],
         String(current.computeSetting), (value) => {
             current.computeSetting = Number(value);
-            current.computeLevel = current.computeSetting || recommendedComputeLevel(runtime?.analysis);
+            current.computeLevel = current.computeSetting || recommendedComputeLevel(runtime?.analysis, runtime?.program);
             runtime?.setComputeLevel(current.computeLevel);
             computeSelect?.select(current.computeLevel);
             coverCompute?.select(current.computeLevel);
             applyRenderMode();
             persistSettings();
         });
-    const settingsTurbo = settingSelect(executionSettings, '실행 배속',
-        '작품 시간과 로직이 진행되는 배율입니다.', TURBO.map((v) => [String(v), `${v}×`]),
-        String(current.turbo), (value) => {
+    settingsCompute.classList.add('ev-compute-segments');
+    const computeSelection = movingChoice(settingsCompute, [...settingsCompute.querySelectorAll('.ev-segment')], option => option.querySelector('input').checked);
+    const settingsTurbo = settingNumber(executionSettings, '실행 배속',
+        '작품의 진행 속도를 바꿔요. 1~16배로 설정할 수 있어요.', current.turbo, (value) => {
             current.turbo = Math.max(1, Math.min(16, Number(value) || 1));
             runtime?.setTurbo(current.turbo);
             syncDororongMode();
@@ -518,23 +1010,33 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             persistSettings();
         });
     settingsDororong = settingToggle(executionSettings, '도로롱 모드',
-        '반복 실행 순서를 유지하면서 여러 틱을 연속 처리해 더 빠르게 실행해요. 작품에 따라 실제 속도와 화면 반응이 달라질 수 있어요.',
+        '한 프레임의 처리 시간 안에서 여러 계산을 묶어 실행해요. ‘연속 처리’와 함께 쓰면 계산 사이 대기도 줄여요.',
         isDororongActive(), (value) => {
             if (current.turbo > 1) return;
             current.dororongMode = value;
             syncDororongMode();
             persistSettings();
         });
-    const renderModeSelect = settingSelect(executionSettings, '화면 갱신',
-        '연산 속도와 별개이며, 자동은 모니터 주사율에 맞춥니다.',
+    const preserveLoopYieldToggle = settingSegments(executionSettings, '실행 처리 방식',
+        '틱 단위 처리는 틱 사이의 대기를 유지해요. 연속 처리는 계산 사이의 대기를 줄여요.',
+        [['keep', '틱 단위 처리'], ['fast', '연속 처리']], current.preserveLoopYield ? 'keep' : 'fast', (value) => {
+            current.preserveLoopYield = value === 'keep';
+            runtime?.setPreserveLoopYield?.(current.preserveLoopYield);
+            persistSettings();
+        });
+    executionSettings.insertBefore(preserveLoopYieldToggle.closest('.ev-setting-row'), settingsTurbo.closest('.ev-setting-row'));
+
+    const displaySettings = settingsSection('화면·소리', '화면 갱신 · 화질 · 음량');
+    const renderModeSelect = settingSelect(displaySettings, '화면 표시 속도',
+        '화면을 갱신하는 횟수예요. 작품의 진행 속도와는 별개예요.',
         [['auto', '자동'], ['60', '60 fps'], ['120', '120 fps'], ['max', '제한 없음']],
         current.renderMode, (value) => {
             current.renderMode = value;
             applyRenderMode();
             persistSettings();
         });
-    const renderQualitySelect = settingSelect(executionSettings, '렌더 품질',
-        '무대 크기는 유지하고 내부 렌더 해상도만 조절합니다. 자동은 GPU 표시 병목일 때 천천히 조절합니다.',
+    const renderQualitySelect = settingSelect(displaySettings, '화면 선명도',
+        '선명함과 화면 처리 부담을 조절해요. 무대 크기는 그대로예요.',
         [['auto', '자동'], ['1', '선명 100%'], ['0.75', '균형 75%'], ['0.5', '성능 50%']],
         current.renderQuality, (value) => {
             current.renderQuality = value;
@@ -542,18 +1044,17 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             persistSettings();
         });
 
-    const volumeSetting = settingRange(executionSettings, '음량',
-        '작품의 원래 음량에 적용되는 전체 출력 음량입니다.', current.volume, (value) => {
+    const volumeSetting = settingRange(displaySettings, '음량',
+        '작품 전체의 소리 크기를 조절해요.', current.volume, (value) => {
             current.volume = value;
-            volumeInput.value = String(value);
+            volumeInput.value = String(value); paintVolumeValue();
             volumeIcon.innerHTML = value === 0 ? ICON.muted : ICON.sound;
             runtime?.setVolume?.(value);
             persistSettings();
         });
 
-    const displaySettings = settingsSection('화면', '표시와 진단 정보');
     const diagnosticsToggle = settingToggle(displaySettings, '성능 정보 표시',
-        'FPS와 TPS를 무대 위에 표시합니다. 티어와 면 수는 아래 진단에서 확인합니다.', current.diagnostics, (value) => {
+        '화면과 연산의 갱신 횟수를 표시해요. 자세한 수치는 진단에서 볼 수 있어요.', current.diagnostics, (value) => {
             current.diagnostics = value;
             root.classList.toggle('show-diagnostics', value);
             persistSettings();
@@ -562,9 +1063,10 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     fullSettingsButton.type = 'button';
     fullSettingsButton.textContent = '전체화면 전환';
 
-    const environmentSettings = settingsSection('환경 설정', 'Entry·기기·터치 실행 환경');
-    const boostToggle = settingToggle(environmentSettings, 'Entry 부스터 모드로 보고',
-        '작품에 환경값만 전달하며 Dorongi 자체 속도에는 영향을 주지 않습니다.',
+    const environmentSettings = settingsSection('호환성·실행 환경', 'TessVM · DutScript · 기기 인식');
+    environmentSettings.appendChild(coverNotice);
+    const boostToggle = settingToggle(environmentSettings, 'Entry 부스트 인식',
+        '부스트 모드를 켰을 때의 실행 결과를 보여줘요. 실행 가속은 도로롱·AXOLOTL에서 설정해요.',
         current.boostMode, (value) => {
             current.boostMode = value;
             paintCoverBoost();
@@ -572,54 +1074,68 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             persistSettings();
             if (runtime?.program) configureEnvironmentNotices(runtime.program);
         });
-    const deviceModeSelect = settingSelect(environmentSettings, '기기 인식', `자동 감지 결과: ${detectedDevice === 'desktop' ? 'PC' : detectedDevice === 'tablet' ? '태블릿' : '스마트폰'}`,
-        [['auto', '자동 감지'], ['desktop', 'PC'], ['tablet', '태블릿'], ['mobile', '스마트폰']],
+    const deviceModeSelect = settingSegments(environmentSettings, '기기 인식', `자동 감지 결과: ${detectedDevice === 'desktop' ? 'PC' : detectedDevice === 'tablet' ? '태블릿' : '스마트폰'}`,
+        [['auto', '자동', ICON.auto], ['desktop', 'PC', ICON.desktop], ['tablet', '태블릿', ICON.tablet], ['mobile', '스마트폰', ICON.mobile]],
         current.deviceMode, (value) => {
             current.deviceMode = value;
             applyEnvironment();
             persistSettings();
         });
-    const touchModeSelect = settingSelect(environmentSettings, '화면 터치 가능 여부', `자동 감지 결과: ${detectedTouch ? '사용 가능' : '사용 불가'}`,
-        [['auto', '자동 감지'], ['on', '사용 가능으로 보고'], ['off', '사용 불가로 보고']],
+    const touchModeSelect = settingSegments(environmentSettings, '터치 인식', `자동 감지 결과: ${detectedTouch ? '사용 가능' : '사용 불가'}`,
+        [['auto', '자동', ICON.auto], ['on', '가능', ICON.on], ['off', '불가', ICON.off]],
         current.touchMode, (value) => {
             current.touchMode = value;
             applyEnvironment();
             persistSettings();
         });
 
-    const experimentalSettings = settingsSection('실험적 기능', '다른 실행기의 런타임 지문 호환');
-    const tessModeSelect = settingSelect(experimentalSettings, 'TessVM 호환성 설정',
-        '예약 변수, 포인터 델타, 스크롤 값과 $SCROLL 신호를 TessVM 방식으로 연결합니다.',
-        [['auto', '자동 감지'], ['on', '항상 사용'], ['off', '사용 안 함']],
+    const tessModeSelect = settingSegments(environmentSettings, 'TessVM 환경',
+        '전용 변수와 마우스·휠 입력을 연결해요. 자동은 작품에서 사용 여부를 감지해요.',
+        [['auto', '자동', ICON.auto], ['on', '켬', ICON.on], ['off', '끔', ICON.off]],
         current.tessMode, (value) => {
             current.tessMode = value;
             runtime?.setTessCompatibility(value);
             persistSettings();
             if (runtime?.program) configureEnvironmentNotices(runtime.program);
         });
-    const dutModeToggle = settingToggle(experimentalSettings, 'DutScript 호환 모드',
-        'HEX 반환 형식과 시작 직후 마우스 충돌 판정을 DutScript 작품의 감지 방식에 맞춥니다.',
+    const dutModeSelect = settingSegments(environmentSettings, 'DutScript 환경',
+        '작품의 실행 환경 확인 코드를 감지해요. 적용하면 DutScript 환경으로 응답해요.',
+        [['auto', '자동', ICON.auto], ['on', '켬', ICON.on], ['off', '끔', ICON.off]],
         current.dutMode, (value) => {
             current.dutMode = value;
-            runtime?.setDutCompatibility(value);
+            applyDutEnvironment();
             persistSettings();
+            if (runtime?.program) configureEnvironmentNotices(runtime.program);
         });
-    const axolotlModeToggle = settingToggle(experimentalSettings, 'AXOLOTL MODE',
-        '일부 반복 지연을 생략해 연산 성능의 한계에 도전해요. 대규모 계산에 적합한 실험적 기능이며, 일반 게임의 동작이 달라질 수 있어요.',
+    environmentSettings.prepend(tessModeSelect.closest('.ev-setting-row'), dutModeSelect.closest('.ev-setting-row'));
+    const advancedSettings = settingsSection('고급 설정', 'AXOLOTL · 강제 실행');
+    const axolotlModeToggle = settingToggle(advancedSettings, 'AXOLOTL MODE',
+        '반복 대기를 더 줄여 무거운 계산에 집중해요. 게임의 움직임은 달라질 수 있어요.',
         current.axolotlMode, (value) => {
             current.axolotlMode = value;
             runtime?.setAxolotlMode(value);
             persistSettings();
         });
-    const forceToggle = settingToggle(experimentalSettings, '미지원 블록 무시하고 강행',
-        '옮기지 못한 블록을 제외하므로 작품 결과가 달라질 수 있습니다.',
+    const forceToggle = settingToggle(advancedSettings, '미지원 블록 건너뛰기',
+        '지원하지 않는 블록을 빼고 실행해요. 작품이 다르게 동작할 수 있어요.',
         current.force === true, (value) => {
             current.force = value;
             persistSettings();
         });
-    const originButton = el('button', 'ev-setting-action', environmentSettings);
+    function applyRecommendedLevel() {
+        const level = recommendedComputeLevel(runtime?.analysis, runtime?.program);
+        current.computeSetting = level; current.computeLevel = level;
+        runtime?.setComputeLevel(level); settingsCompute.value = String(level);
+        computeSelect?.select(level); coverCompute?.select(level);
+        updateSettingsSummary(); persistSettings();
+    }
+    const originButton = el('button', 'ev-setting-action', executionSettings);
     originButton.type = 'button';
-    originButton.textContent = '이 작품을 엔트리 원본으로 열기';
+    originButton.textContent = '원본으로 실행';
+    const coverOrigin = el('button', 'ev-cover-origin', coverQuick);
+    coverOrigin.type = 'button'; coverOrigin.textContent = '원본으로 실행';
+    coverOrigin.onclick = () => originButton.click();
+
 
     const diagnosticsSettings = settingsSection('진단', '실행 상태와 호환성');
     const diagnosticReadout = el('dl', 'ev-diagnostic-readout', diagnosticsSettings);
@@ -628,28 +1144,145 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         + '<div><dt>완료 로직</dt><dd data-ev-diag="tick">—</dd></div>'
         + '<div><dt>프레임</dt><dd data-ev-diag="frame">—</dd></div>'
         + '<div><dt>렌더 해상도</dt><dd data-ev-diag="resolution">—</dd></div>'
-        + '<div><dt>분석 티어</dt><dd data-ev-diag="tier">—</dd></div>'
+        + '<div><dt>권장 연산 단계</dt><dd data-ev-diag="tier">—</dd></div>'
         + '<div><dt>표시 면</dt><dd data-ev-diag="faces">—</dd></div>';
+    const diagNodes = {
+        fps: diagnosticReadout.querySelector('[data-ev-diag="fps"]'),
+        content: diagnosticReadout.querySelector('[data-ev-diag="content"]'),
+        tick: diagnosticReadout.querySelector('[data-ev-diag="tick"]'),
+        frame: diagnosticReadout.querySelector('[data-ev-diag="frame"]'),
+        tier: diagnosticReadout.querySelector('[data-ev-diag="tier"]'),
+        faces: diagnosticReadout.querySelector('[data-ev-diag="faces"]'),
+        resolution: diagnosticReadout.querySelector('[data-ev-diag="resolution"]'),
+    };
+
+    function scrollSettingsTo(target, center = false) {
+        if (!target) return;
+        const box = settingsBody.getBoundingClientRect();
+        const item = target.getBoundingClientRect();
+        const inset = center ? Math.max(0, (settingsBody.clientHeight - item.height) / 2) : 8;
+        settingsBody.scrollTo({ top: settingsBody.scrollTop + item.top - box.top - inset, behavior: reducedMotion() ? 'instant' : 'smooth' });
+    }
+    const aliases = new Map([
+        ['연산 단계', '성능 프로필 연산 규모 처리량 단계 tier compute budget'],
+        ['반복문 처리', '틱 양보 틱양보 루프 loop yield 모션 물리 애니메이션 너무 빠름 너무 빨라 원래 속도 반복 지연'],
+        ['도로롱 모드', '도롱이 도로롱 dororong dorongi 가속 빠르게 부드럽게'],
+        ['AXOLOTL MODE', '아홀로틀 아졸로틀 axolotl 최고 성능 극한 반복'],
+        ['실행 배속', '배속 속도 빨리 빠르게 느리게 speed turbo 2배 16배'],
+        ['화면 표시 속도', 'fps 프레임 화면 갱신 주사율 끊김 끊겨 버벅 버벅거림 렉 렉걸림 부드러움'],
+        ['화면 선명도', '화질 해상도 렌더 품질 선명 흐림 뿌옇게 깨짐 quality resolution'],
+        ['음량', '소리 사운드 음소거 음악 소리가 안나 소리가안들려 소리안들려 안들림 노래안나와 작음 큼 volume sound mute'],
+        ['터치 인식', '화면 터치 가능 여부 터치스크린 touch 모바일 핸드폰'],
+        ['Entry 부스트 인식', '부스트 부스터 boost 엔트리 고속 모드 인식'],
+        ['TessVM 호환', '테스 테스브이엠 테스vm tessvm 호환성 스크롤 휠 scroll'],
+        ['DutScript 호환 모드', '둣스크립트 둣스크 둣 dut dutscript 호환성'],
+        ['미지원 블록 건너뛰기', '강행 강제 실행 지원 안됨 무시 force unsupported'],
+        ['기기 인식', 'pc 컴퓨터 데스크탑 태블릿 스마트폰 핸드폰 device mobile'],
+    ]);
+    const normalizeSearch = (value) => value.toLocaleLowerCase().replace(/[\s·_-]+/g, '');
+    let searchOpenState = null;
+    const filterSettings = () => {
+        const query = normalizeSearch(settingsSearch.value.trim());
+        if (query && !searchOpenState) searchOpenState = settingsSections.map((section) => section.open);
+        let total = 0;
+        settingsSections.forEach((section, index) => {
+            let matches = 0;
+            const title = section.querySelector('summary strong').textContent.toLocaleLowerCase();
+            for (const row of section.querySelectorAll('.ev-setting-row, .ev-setting-action, .ev-diagnostic-readout')) {
+                const label = row.querySelector('.ev-setting-copy strong')?.textContent || '';
+                const haystack = normalizeSearch(`${title} ${row.textContent} ${aliases.get(label) || ''}`);
+                const match = !query || haystack.includes(query);
+                row.hidden = !match;
+                if (match) matches++;
+            }
+            section.hidden = Boolean(query && !matches);
+            if (query && matches) section.open = true;
+            if (!query && searchOpenState) section.open = searchOpenState[index];
+            total += matches;
+        });
+        if (!query) searchOpenState = null;
+        const noticeMatches = coverNotice.childElementCount > 0 && (!query || normalizeSearch(coverNotice.textContent).includes(query));
+        coverNotice.hidden = !noticeMatches;
+        settingsEmpty.hidden = total > 0 || noticeMatches;
+    };
+    settingsSearch.addEventListener('input', filterSettings);
+    const clearSettingsSearch = () => {
+        if (!settingsSearch.value) return;
+        settingsSearch.value = '';
+        filterSettings();
+    };
+    for (const [group, label] of [[executionSettings, '실행'], [preserveLoopYieldToggle, '반복문'], [displaySettings, '화면'], [environmentSettings, '호환성'], [advancedSettings, '고급'], [diagnosticsSettings, '진단']]) {
+        const jump = el('button', '', settingsNav);
+        jump.type = 'button';
+        jump.textContent = label;
+        jump.addEventListener('click', () => {
+            clearSettingsSearch();
+            const section = group.closest('.ev-settings-section');
+            section.open = true;
+            const target = group === preserveLoopYieldToggle ? group.closest('.ev-setting-row') : section;
+            scrollSettingsTo(target);
+        });
+    }
+    updateSettingsSummary();
 
     const settingsFoot = el('footer', 'ev-settings-foot', settingsPanel);
     const resetSettings = el('button', 'ev-setting-reset', settingsFoot);
     resetSettings.type = 'button';
-    resetSettings.textContent = '자동 설정으로 초기화';
-    el('span', '', settingsFoot).textContent = '변경 사항은 다음 작품에도 적용됩니다.';
+    resetSettings.textContent = '설정 초기화';
+    const resetShade = el('div', 'ev-reset-shade', root);
+    resetShade.hidden = true;
+    resetShade.setAttribute('role', 'alertdialog');
+    resetShade.setAttribute('aria-modal', 'true');
+    resetShade.setAttribute('aria-label', '설정 초기화 확인');
+    const resetCard = el('section', 'ev-reset-card', resetShade);
+    el('h3', '', resetCard).textContent = '설정을 초기화할까요?';
+    el('p', '', resetCard).textContent = '실행·화면·호환성 설정을 기본값으로 돌려요.';
+    const resetActions = el('div', 'ev-reset-actions', resetCard);
+    const resetCancel = el('button', '', resetActions); resetCancel.type = 'button'; resetCancel.textContent = '취소';
+    const resetConfirm = el('button', '', resetActions); resetConfirm.type = 'button'; resetConfirm.textContent = '초기화';
+    const closeReset = () => { transitionLayer(resetShade, false, resetCard); resetSettings.focus({preventScroll:true}); };
+    resetCancel.onclick = closeReset;
+    resetConfirm.onclick = () => { applyDefaultSettings(); closeReset(); };
+    resetShade.addEventListener('pointerdown', event => { if(event.target === resetShade) closeReset(); });
+    resetShade.addEventListener('keydown', event => {
+        if(event.key === 'Escape'){ event.preventDefault(); closeReset(); }
+        if(event.key === 'Tab'){ event.preventDefault(); (document.activeElement === resetCancel ? resetConfirm : resetCancel).focus({preventScroll:true}); }
+    });
+
+    el('span', '', settingsFoot).textContent = '다음 작품에도 적용돼요. 빈 곳을 드래그해 이동할 수 있어요.';
 
     let settingsTransitionTimer = 0;
+    let settingsReturnFocus = null;
     const openSettings = (section = null, target = null) => {
+        // Render saved state explicitly; do not trust browser-restored form UI.
+        syncDororongMode();
+        axolotlModeToggle.checked = current.axolotlMode;
+        boostToggle.checked = current.boostMode;
+        forceToggle.checked = current.force === true;
+        diagnosticsToggle.checked = current.diagnostics;
+        preserveLoopYieldToggle.value = current.preserveLoopYield ? 'keep' : 'fast';
+        tessModeSelect.value = current.tessMode;
+        dutModeSelect.value = current.dutMode;
+        deviceModeSelect.value = current.deviceMode;
+        touchModeSelect.value = current.touchMode;
+        if (settingsShade.hidden) settingsReturnFocus = document.activeElement;
+        clearSettingsSearch();
+        updateSettingsSummary();
         clearTimeout(settingsTransitionTimer);
         settingsShade.classList.remove('is-closing');
         settingsShade.hidden = false;
-        if (section) section.open = true;
-        else settingsPanel.scrollTop = 0;
+        if (section) section._evSetOpen ? section._evSetOpen(true) : section.open = true;
+        else settingsBody.scrollTop = 0;
         requestAnimationFrame(() => {
             settingsShade.classList.add('is-open');
             if (target) {
-                target.classList.add('is-revealed');
-                target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-                setTimeout(() => target.classList.remove('is-revealed'), 1600);
+                scrollSettingsTo(target, true);
+                target._evHighlight?.cancel();
+                if (!reducedMotion()) target._evHighlight = target.animate([
+                    {backgroundColor:'rgba(67,211,174,0)',boxShadow:'0 0 0 0 rgba(67,211,174,0)',offset:0},
+                    {backgroundColor:'rgba(67,211,174,.13)',boxShadow:'0 0 20px 5px rgba(67,211,174,.12)',offset:.35},
+                    {backgroundColor:'rgba(67,211,174,0)',boxShadow:'0 0 28px 8px rgba(67,211,174,0)',offset:1},
+                ], {duration:1200,easing:'cubic-bezier(.25,.65,.3,1)',iterations:1});
             }
         });
         settingsClose.focus({ preventScroll: true });
@@ -662,12 +1295,68 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         settingsTransitionTimer = setTimeout(() => {
             settingsShade.hidden = true;
             settingsShade.classList.remove('is-closing');
-        }, 300);
-        stageWrap.focus({ preventScroll: true });
+        }, reducedMotion() ? 0 : 300);
+        const returnTarget = settingsReturnFocus?.isConnected ? settingsReturnFocus : stageWrap;
+        returnTarget.focus({ preventScroll: true });
     };
+    // Notices can target execution, compatibility, or advanced controls.
     const revealEnvironment = (target) => openSettings(
-        environmentSettings.closest('.ev-settings-section'), target,
+        target?.closest('.ev-settings-section'), target,
     );
+    settingsPanel.addEventListener('keydown', (event) => {
+        if (event.key !== 'Tab' || !resetShade.hidden) return;
+        const focusable = [...settingsPanel.querySelectorAll('button, input, summary, select, [tabindex="0"]')]
+            .filter((node) => !node.disabled && node.getClientRects().length && !node.closest('[hidden], [inert]'));
+        const first = focusable[0];
+        const last = focusable.at(-1);
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    });
+
+    [settingsCompute, settingsTurbo, preserveLoopYieldToggle].forEach((control, index) => {
+        summaryValues[index].parentElement.onclick = () => revealEnvironment(control.closest('.ev-setting-row'));
+    });
+    summaryDororong.onclick = () => revealEnvironment(settingsDororong.closest('.ev-setting-row'));
+    summaryAxolotl.onclick = () => revealEnvironment(axolotlModeToggle.closest('.ev-setting-row'));
+    summaryTess.onclick = () => revealEnvironment(tessModeSelect.closest('.ev-setting-row'));
+    summaryDut.onclick = () => revealEnvironment(dutModeSelect.closest('.ev-setting-row'));
+ summaryBoost.onclick = () => revealEnvironment(boostToggle.closest('.ev-setting-row'));
+ summaryDevice.onclick = () => revealEnvironment(deviceModeSelect.closest('.ev-setting-row'));
+ summaryTouch.onclick = () => revealEnvironment(touchModeSelect.closest('.ev-setting-row'));
+    coverAlert.onclick = () => revealEnvironment(coverNotice);
+
+    let panelDrag = null;
+    let suppressPanelClickUntil = 0;
+    settingsBody.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0 || event.pointerType === 'touch') return;
+        suppressPanelClickUntil = 0;
+        if (event.target.closest('input[type="range"],input[type="number"],input[type="text"],select,textarea,[role="slider"]')) return;
+        panelDrag = { id: event.pointerId, y: event.clientY, scroll: settingsBody.scrollTop, moved: false };
+    });
+    settingsBody.addEventListener('pointermove', (event) => {
+        if (!panelDrag || panelDrag.id !== event.pointerId) return;
+        const delta = event.clientY - panelDrag.y;
+        if (!panelDrag.moved && Math.abs(delta) < 5) return;
+        panelDrag.moved = true;
+        if (!settingsBody.hasPointerCapture(event.pointerId)) settingsBody.setPointerCapture(event.pointerId);
+        settingsBody.classList.add('is-dragging');
+        event.preventDefault();
+        settingsBody.scrollTop = panelDrag.scroll - delta;
+    });
+    const finishPanelDrag = (event) => {
+        if (!panelDrag || event.pointerId !== panelDrag.id) return;
+        if (panelDrag.moved) suppressPanelClickUntil = performance.now() + 200;
+        panelDrag = null;
+        settingsBody.classList.remove('is-dragging');
+        if (settingsBody.hasPointerCapture(event.pointerId)) settingsBody.releasePointerCapture(event.pointerId);
+    };
+    settingsBody.addEventListener('pointerup', finishPanelDrag);
+    settingsBody.addEventListener('pointercancel', finishPanelDrag);
+    settingsBody.addEventListener('lostpointercapture', finishPanelDrag);
+    settingsBody.addEventListener('pointerleave', (event) => { if (panelDrag && !panelDrag.moved) finishPanelDrag(event); });
+    settingsBody.addEventListener('click', (event) => {
+        if (performance.now() < suppressPanelClickUntil) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
 
     const paintCoverBoost = () => {
         coverBoost.setAttribute('aria-checked', current.boostMode ? 'true' : 'false');
@@ -683,11 +1372,12 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         revealEnvironment(boostToggle.closest('.ev-setting-row'));
         if (runtime?.program) configureEnvironmentNotices(runtime.program);
     };
-    coverOrigin.onclick = () => onFallback('이 작품은 엔트리 원본으로 실행합니다');
 
     function configureEnvironmentNotices(program) {
+        updateSettingsSummary();
         coverNotice.textContent = '';
         const notices = [];
+        if (launchWarning) notices.push({kind:'unsupported',text:launchWarning,target:forceToggle.closest('.ev-setting-row')});
         if (program?.usedHostSlots?.includes(18)) {
             notices.push({
                 kind: 'boost',
@@ -708,13 +1398,34 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             notices.push({
                 kind: 'tess',
                 text: current.tessMode === 'off'
-                    ? 'TessVM 전용 환경 감지 · 호환성은 현재 꺼짐'
-                    : 'TessVM 전용 환경을 감지해 호환성을 자동 적용했습니다',
+                    ? 'TessVM 전용 환경 감지 · 현재 호환 환경은 해제되어 있어요'
+                    : `TessVM 전용 환경 감지 · ${current.tessMode === 'auto' ? '호환 환경을 자동 적용했어요' : '호환 환경 적용 중'}`,
                 target: tessModeSelect.closest('.ev-setting-row'),
             });
         }
+        if (program?.usesDutScript || program?.hasDutCapabilityProbe || program?.dutStartupImageProbes?.length) {
+            const reason = [program.usesDutScript || program.hasDutCapabilityProbe ? 'HEX 반환 형식' : '', program.dutStartupImageProbes?.length ? '초기 이미지 접촉' : ''].filter(Boolean).join('·');
+            notices.push({
+                kind: 'dut',
+                text: isDutEnvironmentActive()
+                    ? `DutScript ${reason} 환경 판별 코드 감지 · ${current.dutMode === 'auto' ? '호환 환경을 자동 적용했어요' : '호환 환경 적용 중'}`
+                    : `DutScript ${reason} 환경 판별 코드를 감지했어요 · 현재 호환 환경은 해제되어 있어요`,
+                target: dutModeSelect.closest('.ev-setting-row'),
+            });
+        }
+        // A broken image plus ordinary collision logic is not proof of a
+        // specific runtime. Surface the candidate without changing its mode.
+        const failedImages = new Set(runtime?.assetReport?.missing || []);
+        const currentImageFailure = program?.usesTouching && (program.objects || []).some(object =>
+            (object.pictures || []).some(picture => failedImages.has(picture.src)));
+        if (!program?.usesDutScript && !program?.hasDutCapabilityProbe && !program?.dutStartupImageProbes?.length && currentImageFailure) {
+            notices.push({kind:'image-contact',
+                text:'이미지 로드 실패가 접촉 판정에 영향을 줄 수 있어요. DutScript용 작품이라면 호환 환경을 확인해 주세요.',
+                target:dutModeSelect.closest('.ev-setting-row')});
+        }
         for (const notice of notices) {
             const row = el('div', `ev-cover-notice is-${notice.kind}`, coverNotice);
+            row.style.setProperty('--ev-notice-delay', `${Math.min(5, coverNotice.children.length - 1) * 35}ms`);
             el('span', '', row).textContent = notice.text;
             const button = el('button', '', row);
             button.type = 'button';
@@ -722,6 +1433,8 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             button.onclick = () => revealEnvironment(notice.target);
         }
         coverNotice.hidden = notices.length === 0;
+        coverAlert.innerHTML = `${ICON.settings}<span>이 작품의 설정 알림 ${notices.length}개</span><span aria-hidden="true">보기</span>`;
+        transitionLayer(coverAlert, notices.length > 0);
     }
     settingsButton.onclick = () => {
         if (!settingsShade.hidden && !settingsShade.classList.contains('is-closing')) closeSettings();
@@ -735,13 +1448,16 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     settingsPanel.addEventListener('pointerdown', (event) => event.stopPropagation());
     root.addEventListener('pointerdown', (event) => {
         for (const button of root.querySelectorAll('.ev-setting-select[aria-expanded="true"]')) {
-            if (!button.closest('.ev-setting-picker')?.contains(event.target)) button.click();
+            const menu = document.getElementById(button.getAttribute('aria-controls'));
+            if (!button.closest('.ev-setting-picker')?.contains(event.target) && !menu?.contains(event.target)) button.click();
         }
     }, true);
     fullSettingsButton.onclick = () => fullButton.click();
-    resetSettings.onclick = () => {
-        current.computeSetting = 0;
-        current.computeLevel = recommendedComputeLevel(runtime?.analysis);
+    resetSettings.onclick = () => { transitionLayer(resetShade, true, resetCard); resetCancel.focus({preventScroll:true}); };
+    const applyDefaultSettings = () => {
+        current.computeSetting = 1;
+        current.computeLevel = 1;
+        current.force = false;
         current.turbo = 1;
         current.renderMode = 'auto';
         current.renderQuality = 'auto';
@@ -749,11 +1465,14 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         current.touchMode = 'auto';
         current.boostMode = false;
         current.tessMode = 'auto';
-        current.dutMode = false;
+        current.dutMode = 'auto';
         current.dororongMode = false;
+        current.axolotlMode = false;
+        axolotlModeToggle.checked = false;
+        runtime?.setAxolotlMode(false);
         current.diagnostics = false;
         current.volume = 100;
-        settingsCompute.value = '0';
+        settingsCompute.value = '1';
         settingsTurbo.value = '1';
         renderModeSelect.value = 'auto';
         renderQualitySelect.value = 'auto';
@@ -762,13 +1481,13 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         diagnosticsToggle.checked = false;
         volumeSetting.value = '100';
         volumeSetting.previousElementSibling.textContent = '100%';
-        volumeInput.value = '100';
+        volumeInput.value = '100'; paintVolumeValue();
         volumeIcon.innerHTML = ICON.sound;
         boostToggle.checked = false;
         paintCoverBoost();
         forceToggle.checked = false;
         tessModeSelect.value = 'auto';
-        dutModeToggle.checked = false;
+        dutModeSelect.value = 'auto';
         syncDororongMode();
         root.classList.remove('show-diagnostics');
         runtime?.setComputeLevel(current.computeLevel);
@@ -776,7 +1495,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         runtime?.setVolume?.(100);
         applyEnvironment();
         runtime?.setTessCompatibility('auto');
-        runtime?.setDutCompatibility(false);
+        applyDutEnvironment();
         applyRenderMode();
         applyRenderQuality();
         computeSelect?.select(current.computeLevel);
@@ -785,7 +1504,13 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         coverTurbo?.select(1);
         if (runtime?.program) configureEnvironmentNotices(runtime.program);
         persistSettings();
-        closeSettings();
+        current.preserveLoopYield = true;
+        preserveLoopYieldToggle.value = 'keep';
+        current.axolotlMode = false; axolotlModeToggle.checked = false;
+        runtime?.setAxolotlMode(false);
+        runtime?.setPreserveLoopYield?.(true);
+        updateSettingsSummary();
+        persistSettings();
     };
     root.classList.toggle('show-diagnostics', current.diagnostics);
 
@@ -798,43 +1523,49 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
 
     function paintTexts() {
         const vm = runtime?.vm;
-        if (!vm) return;
-        const order = [...vm.drawOrder()];
-        const z = new Map(order.map((objectIndex, index) => [objectIndex, index + 1]));
+        // Keep DOM text in the same completed frame as the sprite canvas.
+        if (!vm || vm.tickInProgress) return;
+        textLayer.style.opacity = runtime?.textures?.getText ? '0' : '';
+        const order = vm.entityDrawOrder ? [...vm.entityDrawOrder()] : [...vm.drawOrder()];
+        const z = new Map(order.map((index, rank) => [index, rank + 1]));
         const rows = [];
-        const displayScale = Math.max(0.25, stageWrap.clientWidth / 480);
+        const stageRef = runtime?.stageToCss ? runtime.stageToCss(0, 0) : null;
+        const displayScale = stageRef?.scale || Math.max(0.25, stageWrap.clientWidth / 480);
         for (let entity = 0; entity < vm.entityCapacity; entity += 1) {
             const objectIndex = vm.entObject[entity];
             const object = vm.objects[objectIndex];
+            if (objectIndex < 0 || (vm._onCurrentScene && !vm._onCurrentScene(objectIndex))) continue;
             if (!vm.entAlive[entity] || !vm.entVisible[entity]) continue;
             const text = String(vm.entTexts?.[entity] || vm.texts[objectIndex]
                 || object.start?.text || '').slice(0, 1_048_576);
-            // Entry's text_write block belongs to textBox objects. Speech from
-            // ordinary sprites is painted by the separate bubble layer.
             if (object?.objectType !== 'textBox') continue;
-            // Entry uses a zero-width character as an empty text-box placeholder.
-            // Painting dozens of those clones creates large invisible DOM boxes.
             if (!text || !text.replace(/[\u200B-\u200D\uFEFF\s]/g, '')) continue;
             const style = vm.entTextStyles?.[entity] || vm.textStyles[objectIndex] || {};
-            const font = style.font || object.start?.font
-                || `${object.start?.fontSize || 12}px sans-serif`;
-            // Entry scales a text entity as a whole.  F1-style HUD projects
-            // create a 20px textbox clone and shrink it to 40%; ignoring that
-            // entity scale made the DOM text exactly 2.5x too large.
-            const entityTextScale = Math.max(0.01, Math.abs(vm.entScaleY[entity] || 1));
-            const scaledFont = font.replace(/(\d+(?:\.\d+)?)px/i,
-                (_, size) => `${Math.max(1, Number(size) * displayScale * entityTextScale)}px`);
-            rows.push([entity, text, vm.entX[entity], vm.entY[entity], z.get(objectIndex) || 10,
+            const font = style.font || object.start?.font || '';
+            let fontSize = Number(style.fontSize || object.start?.fontSize) || 0;
+            if (!fontSize) {
+                const match = font.match(/(\d+(?:\.\d+)?)px/i);
+                fontSize = match ? parseFloat(match[1]) : 14;
+            }
+            const fontFamily = font.replace(/.*?(\d+(?:\.\d+)?)px\s*/i, '').trim() || 'sans-serif';
+            const isBold = /bold/i.test(font);
+            const isItalic = /italic/i.test(font);
+            const targetFontSize = Math.max(1, Math.round(fontSize * displayScale));
+            const scaledFont = `${isItalic ? 'italic ' : ''}${isBold ? 'bold ' : ''}${targetFontSize}px ${fontFamily}`;
+
+            rows.push([entity, text, vm.entX[entity], vm.entY[entity], z.get(vm.entityDrawOrder ? entity : objectIndex) || 10,
                 style.color || object.start?.color || '#000000',
                 style.background || object.start?.background || 'transparent',
                 scaledFont,
-                Math.abs(vm.entW[entity] * vm.entScaleX[entity]),
-                Math.abs(vm.entH[entity] * vm.entScaleY[entity]),
+                Math.abs(vm.entW[entity] || object.start?.width || 100),
+                Math.abs(vm.entH[entity] || object.start?.height || 40),
                 object.start?.textAlign || 0,
                 vm.entRot[entity] || 0,
                 !!object.start?.lineBreak,
                 !!object.start?.underline,
-                !!object.start?.strike]);
+                !!object.start?.strike,
+                vm.entScaleX[entity] ?? 1,
+                vm.entScaleY[entity] ?? 1]);
         }
         const live = new Set();
         for (const row of rows) {
@@ -855,21 +1586,33 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             const align = row[10]; // Entry: 0=center, 1=left, 2=right
             const x = row[2];
             const y = row[3];
-            const left = `${(((lineBreak ? x - row[8] / 2 : x) + 240) / 480) * 100}%`;
-            const top = `${((135 - (lineBreak ? y + row[9] / 2 : y)) / 270) * 100}%`;
+            let left, top;
+            if (runtime?.stageToCss) {
+                const pos = runtime.stageToCss(x, y);
+                left = `${pos.x}px`;
+                top = `${pos.y}px`;
+            } else {
+                left = `${((x + 240) / 480) * 100}%`;
+                top = `${((135 - y) / 270) * 100}%`;
+            }
             const zIndex = String(row[4]);
             const color = row[5];
             const background = row[6];
             const font = row[7];
-            const width = lineBreak ? `${(row[8] / 480) * 100}%` : 'max-content';
-            const height = lineBreak ? `${(row[9] / 270) * 100}%` : 'auto';
-            const minHeight = lineBreak ? '0' : `${(row[9] / 270) * 100}%`;
+            const rot = row[11];
+            const sx = row[15];
+            const sy = row[16];
+
+            const width = lineBreak ? `${Math.max(1, row[8] * displayScale)}px` : 'max-content';
+            const height = lineBreak ? `${Math.max(1, row[9] * displayScale)}px` : 'auto';
             const whiteSpace = lineBreak ? 'pre-wrap' : 'pre';
             const overflowWrap = lineBreak ? 'anywhere' : 'normal';
+            const overflow = lineBreak ? 'hidden' : 'visible';
             const textAlign = align === 2 ? 'right' : align === 1 ? 'left' : 'center';
-            const anchorX = lineBreak ? 0 : align === 2 ? -100 : align === 1 ? 0 : -50;
-            const anchorY = lineBreak ? 0 : -50;
-            const transform = `translate(${anchorX}%, ${anchorY}%) rotate(${-row[11]}deg)`;
+            const anchorX = -50;
+            const originX = 'center';
+            const transform = `translate(${anchorX}%, -50%) rotate(${-rot}deg) scale(${sx}, ${sy})`;
+            const transformOrigin = `${originX} center`;
             const textDecoration = `${row[13] ? 'underline ' : ''}${row[14] ? 'line-through' : ''}`.trim() || 'none';
 
             const c = node._cache;
@@ -881,11 +1624,12 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             if (c.font !== font) { node.style.font = font; c.font = font; }
             if (c.width !== width) { node.style.width = width; c.width = width; }
             if (c.height !== height) { node.style.height = height; c.height = height; }
-            if (c.minHeight !== minHeight) { node.style.minHeight = minHeight; c.minHeight = minHeight; }
             if (c.whiteSpace !== whiteSpace) { node.style.whiteSpace = whiteSpace; c.whiteSpace = whiteSpace; }
             if (c.overflowWrap !== overflowWrap) { node.style.overflowWrap = overflowWrap; c.overflowWrap = overflowWrap; }
+            if (c.overflow !== overflow) { node.style.overflow = overflow; c.overflow = overflow; }
             if (c.textAlign !== textAlign) { node.style.textAlign = textAlign; c.textAlign = textAlign; }
             if (c.transform !== transform) { node.style.transform = transform; c.transform = transform; }
+            if (c.transformOrigin !== transformOrigin) { node.style.transformOrigin = transformOrigin; c.transformOrigin = transformOrigin; }
             if (c.textDecoration !== textDecoration) { node.style.textDecoration = textDecoration; c.textDecoration = textDecoration; }
         }
         for (const [entity, node] of textNodes) {
@@ -935,45 +1679,57 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     }
 
     function paintOverlays() {
+        fileAsk.sync();
         paintTexts();
         paintBubbles();
         paintVariableMonitors();
         paintTableMonitors();
     }
 
-    function showAsk(question) {
-        askQuestion.textContent = String(question ?? '');
-        askInput.value = '';
-        askLayer.hidden = false;
-        requestAnimationFrame(() => askInput.focus({ preventScroll: true }));
+    const fileAsk = mountFileAsk({
+        layer: askLayer, card: askCard, question: askQuestion, input: askInput, row: askRow,
+        submit: askCard.querySelector('.ev-ask-submit'), getRuntime: () => runtime,
+        onSubmit: (text, attachment) => {
+            runtime.answer(text, attachment);
+            if (askLayer.hidden) stageWrap.focus({ preventScroll: true });
+            runtime.requestInputFrame();
+        },
+    });
+    function showAsk(question) { fileAsk.show(question); }
+
+    function formatVariableDisplay(val) {
+        if (val === undefined || val === null) return '';
+        if (typeof val === 'number') {
+            if (!Number.isFinite(val)) return String(val);
+            if (Number.isInteger(val)) return String(val);
+            return String(Math.round((val + Number.EPSILON) * 1000) / 1000);
+        }
+        if (typeof val === 'string' && /^-?\d+\.\d{4,}$/.test(val.trim())) {
+            const num = Number(val);
+            if (Number.isFinite(num)) {
+                return String(Math.round((num + Number.EPSILON) * 1000) / 1000);
+            }
+        }
+        return String(val);
     }
 
-    askCard.addEventListener('submit', (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!runtime) return;
-        runtime.answer(askInput.value);
-        askLayer.hidden = true;
-        stageWrap.focus({ preventScroll: true });
-        runtime.requestInputFrame();
-    });
-
-    function monitorValue(def) {
+    function monitorValue(def, listRows = null) {
         if (!runtime?.vm) return '';
         if (def.variableType === 'list') {
             const list = runtime.vm.getList(def.id) ?? runtime.vm.getList(def.name) ?? [];
             const shown = [];
             let length = 0;
-            for (let i = 0; i < list.length && i < 100 && length < 4096; i += 1) {
-                const value = String(list[i] ?? '').slice(0, 512);
-                shown.push(`${i + 1}: ${value}`);
+            for (let i = 0; i < list.length && i < 1000 && length < 32768; i += 1) {
+                const value = formatVariableDisplay(list[i]);
+                shown.push(`${i + 1}: ${value.slice(0, 512)}`);
                 length += value.length + 8;
             }
             if (shown.length < list.length) shown.push(`… 외 ${list.length - shown.length}개`);
+            if (listRows) listRows.push(...shown);
             return shown.join('\n');
         }
         const value = runtime.vm.getVariable(def.id) ?? runtime.vm.getVariable(def.name);
-        return value === undefined ? '' : String(value);
+        return formatVariableDisplay(value);
     }
 
     function buildVariableMonitors(variables) {
@@ -984,17 +1740,38 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             const def = {
                 id: String(source.id ?? ''),
                 name: String(source.name ?? source.id ?? ''),
-                variableType: source.variableType === 'list' ? 'list' : 'variable',
+                variableType: source.variableType === 'list'
+                    ? 'list' : source.variableType === 'slide' ? 'slide' : 'variable',
             };
             const monitor = el('div', 'ev-variable', variableLayer);
-            monitor.classList.toggle('is-list', def.variableType === 'list');
+            const isList = def.variableType === 'list';
+            monitor.classList.toggle('is-list', isList);
             monitor.hidden = source.visible !== true;
             monitor.dataset.variableId = def.id;
             monitor.style.left = `${Math.max(0, Math.min(100, ((Number(source.x) || 0) + 240) / 4.8))}%`;
-            monitor.style.top = `${Math.max(0, Math.min(100, (135 - (Number(source.y) || 0)) / 2.7))}%`;
+            monitor.style.top = `${Math.max(0, Math.min(100, ((Number(source.y) || 0) + 135) / 2.7))}%`;
+            if (isList) {
+                monitor.style.transform = 'none';
+                if (source.width) monitor.style.width = `${(Number(source.width) / 4.8).toFixed(2)}%`;
+                if (source.height) monitor.style.height = `${(Number(source.height) / 2.7).toFixed(2)}%`;
+            }
             el('span', 'ev-variable-name', monitor).textContent = def.name;
             const valueNode = el('span', 'ev-variable-value', monitor);
-            variableMonitors.push({ def, monitor, valueNode, last: null });
+            let slider = null;
+            if (def.variableType === 'slide') {
+                monitor.classList.add('is-slider');
+                slider = el('input', 'ev-variable-slider', monitor);
+                slider.type = 'range';
+                slider.min = String(Number.isFinite(Number(source.minValue)) ? source.minValue : 0);
+                slider.max = String(Number.isFinite(Number(source.maxValue)) ? source.maxValue : 100);
+                slider.step = 'any';
+                slider.value = String(source.value ?? slider.min);
+                slider.addEventListener('input', () => {
+                    runtime?.vm?.setVariable(def.id || def.name, Number(slider.value));
+                    runtime?.requestInputFrame();
+                });
+            }
+            variableMonitors.push({ def, monitor, valueNode, slider, last: null });
         }
     }
 
@@ -1034,10 +1811,28 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         for (const item of variableMonitors) {
             item.monitor.hidden = !runtime?.vm?.isMonitorVisible(
                 item.def.id || item.def.name, item.def.variableType === 'list');
-            const value = monitorValue(item.def);
-            if (value === item.last) continue;
+            // Hidden model/geometry lists can contain thousands of strings.
+            // Format their value only when the project actually shows them.
+            if (item.monitor.hidden) continue;
+            const listRows = item.def.variableType === 'list' ? [] : null;
+            const value = monitorValue(item.def, listRows);
+            if (value === item.last && (!listRows || item.listRowNodes?.length === listRows.length)) continue;
             item.last = value;
-            item.valueNode.textContent = value;
+            if (item.def.variableType === 'list') {
+                const previous = item.listRowNodes || [];
+                const rows = listRows.map((text, i) => {
+                    const row = previous[i] || document.createElement('span');
+                    if (!previous[i]) row.className = 'ev-list-row';
+                    if (row.textContent !== text) row.textContent = text;
+                    return row;
+                });
+                item.listRowNodes = rows;
+                if (previous.length !== rows.length) item.valueNode.replaceChildren(...rows);
+            } else item.valueNode.textContent = value;
+            if (item.slider && document.activeElement !== item.slider) {
+                const rawVal = runtime.vm.getVariable(item.def.id) ?? runtime.vm.getVariable(item.def.name);
+                if (rawVal !== undefined) item.slider.value = String(rawVal);
+            }
         }
     }
 
@@ -1075,63 +1870,50 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             speed: runtime?.turbo ?? current.turbo,
             budgetUsage: runtime?.stepBudget ? Math.min(1, m.stepsPerTick / runtime.stepBudget) : 0,
         };
-        const diagFps = diagnosticReadout.querySelector('[data-ev-diag="fps"]');
-        const diagContent = diagnosticReadout.querySelector('[data-ev-diag="content"]');
-        const diagTick = diagnosticReadout.querySelector('[data-ev-diag="tick"]');
-        const diagFrame = diagnosticReadout.querySelector('[data-ev-diag="frame"]');
-        const diagTier = diagnosticReadout.querySelector('[data-ev-diag="tier"]');
-        const diagFaces = diagnosticReadout.querySelector('[data-ev-diag="faces"]');
-        const diagResolution = diagnosticReadout.querySelector('[data-ev-diag="resolution"]');
-        if (diagFps) diagFps.textContent = `${Math.round(m.fps)} fps`;
-        if (diagContent) diagContent.textContent = `${Math.round(m.contentUpdateHz || 0)} fps`;
-        if (diagTick) diagTick.textContent = `${Math.round(m.tickHz)} tps`;
-        if (diagFrame) diagFrame.textContent = `${m.frameMs.toFixed(1)} ms`;
-        if (diagTier) diagTier.textContent = `T${lastStats.tier || runtime?.analysis?.tier || '—'}`;
-        if (diagFaces) diagFaces.textContent = fmtInt(m.triangles || 0);
-        if (diagResolution) diagResolution.textContent = `${m.backingWidth || 0}×${m.backingHeight || 0} · ${Math.round((m.renderScale || 1) * 100)}%`;
-        // [사용자 요청] 자동 연산 규모 실시간 승격/수정 기능 비활성화 (computeSetting === 0 자동 모드에서도 동적 단계 승격 차단)
-        if (false && runtime?.running && current.computeSetting === 0) {
-            // 낮은 TPS만으로 단계를 올리지 않는다. 한 논리 tick을 여러 rAF로
-            // 나누는 작품은 화면은 부드러운데 TPS만 낮을 수 있다. 실제 한 화면의
-            // 메인 스레드 점유가 길게 이어질 때만 예산을 올린다.
-            const overloaded = m.logicMs > 12;
-            autoOverloadSamples = overloaded ? autoOverloadSamples + 1 : 0;
-            const severe = m.logicMs > 45;
-            autoSevereSamples = severe ? autoSevereSamples + 1 : 0;
-            let next = current.computeLevel;
-            if (next === 1 && autoOverloadSamples >= 3) next = 2;
-            else if (next === 2 && autoOverloadSamples >= 3) next = 3;
-            else if (next === 3 && autoOverloadSamples >= 3) next = 4;
-            else if (next === 4 && autoSevereSamples >= 5 && isExtremeComputeWork(runtime.analysis)) next = 5;
-            if (next !== current.computeLevel) {
-                current.computeLevel = next;
-                runtime.setComputeLevel(next);
-                applyRenderMode();
-                computeSelect?.select(next);
-                coverCompute?.select(next);
-                autoOverloadSamples = 0;
-                autoSevereSamples = 0;
-            }
+        if (diagNodes.fps) diagNodes.fps.textContent = `${Math.round(m.fps)} fps`;
+        if (diagNodes.content) diagNodes.content.textContent = `${Math.round(m.contentUpdateHz || 0)} fps`;
+        if (diagNodes.tick) diagNodes.tick.textContent = `${Math.round(m.tickHz)} tps`;
+        if (diagNodes.frame) diagNodes.frame.textContent = `${m.frameMs.toFixed(1)} ms`;
+        if (diagNodes.tier) {
+            const level = Math.max(1, Math.min(5, recommendedComputeLevel(runtime?.analysis || {tier: lastStats.tier || 1})));
+            diagNodes.tier.innerHTML = `${level}/5<span class="ev-step-scale" aria-hidden="true">${Array.from({length:5}, (_, i) => `<i${i < level ? ' class="is-filled"' : ''}></i>`).join('')}</span>`;
         }
+        if (diagNodes.faces) diagNodes.faces.textContent = fmtInt(m.triangles || 0);
+        if (diagNodes.resolution) diagNodes.resolution.textContent = `${m.backingWidth || 0}×${m.backingHeight || 0} · ${Math.round((m.renderScale || 1) * 100)}%`;
+        const overruns = Math.max(0, Number(m.overruns) || 0);
+        const newOverruns = Math.max(0, overruns - previousPressureOverruns);
+        previousPressureOverruns = overruns;
+        const displayHz = Number(m.presentationFps ?? m.fps);
+        const rafHz = Number(m.rafHz ?? displayHz);
+        const targetHz = Math.min(60, runtime?.renderHz > 0 ? runtime.renderHz : 60);
+        const visiblyBehind = Number.isFinite(displayHz) && Number.isFinite(rafHz)
+            && Math.min(displayHz, rafHz) < targetHz * .8;
+        const busy = newOverruns > 0 || (Number(m.logicMs) || 0) > Math.max(12, (runtime?.frameWorkMs || 12) * .9);
+        const computePressure = runtime?.running && visiblyBehind && busy;
+        autoOverloadSamples = computePressure ? autoOverloadSamples + 1 : 0;
+        autoSevereSamples = computePressure ? 0 : autoSevereSamples + 1;
+        if(autoOverloadSamples >= 4) pressureWarning.hidden = false;
+        if(autoSevereSamples >= 6 || !runtime?.running) pressureWarning.hidden = true;
         paintOverlays();
     }
 
     // ── 실행 제어 ────────────────────────────────────────────────────────
 
     function setRunning(on) {
-        playButton.innerHTML = `${on ? ICON.pause : ICON.play}<span>${on ? '일시정지' : '실행'}</span>`;
-        playButton.title = on ? '일시정지' : '실행';
-        playButton.setAttribute('aria-label', playButton.title);
-        root.classList.toggle('is-running', on);
-        if (cover.hidden) {
-            pauseOverlay.hidden = on;
-        } else {
-            pauseOverlay.hidden = true;
-        }
+        if (!on) resetPressureWarning();
+        const nextPauseTitle = stopped ? '정지됨' : '일시정지됨';
+        const replay = !on && !pauseOverlay.hidden && pauseTitle.textContent !== nextPauseTitle;
+        const label = on ? '일시정지' : (stopped || !cover.hidden ? '실행' : '이어하기');
+        playButton.innerHTML = `${on ? ICON.pause : ICON.play}<span>${label}</span>`;
+        playButton.title = label; playButton.setAttribute('aria-label',label);
+        root.classList.toggle('is-running',on);
+        if(!on) pauseTitle.textContent = nextPauseTitle;
+        transitionLayer(pauseOverlay,!on&&cover.hidden,pauseCard,true,replay);
     }
-
     function startWork() {
-        if (!runtime || !booted) return;
+        if (!runtime || !booted || updateBlocked) return;
+        // 반드시 클릭/키 입력의 활성화가 살아 있는 동안 호출해야 한다.
+        runtime.unlockAudio?.();
         if (stopped) {
             // 정지 뒤 새 실행은 보존해 둔 지점이 아니라 작품 처음부터 시작한다.
             runtime.restart();
@@ -1141,9 +1923,10 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             stopButton.title = '정지하기';
             stopButton.setAttribute('aria-label', '정지하기');
         }
+        resetPressureWarning();
         root.classList.remove('is-idle');
-        cover.hidden = true;
-        pauseOverlay.hidden = true;
+        transitionLayer(cover, false, coverCard);
+        transitionLayer(pauseOverlay, false, pauseCard, true);
         if (fpsPill.textContent === '—') {
             fpsPill.textContent = '화면 60 fps · 로직 60 tps';
         }
@@ -1170,8 +1953,6 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             stopButton.innerHTML = `${ICON.stop}<span>정지하기</span>`;
             stopButton.title = '정지하기';
             stopButton.setAttribute('aria-label', '정지하기');
-            pauseTitle.textContent = '일시정지됨';
-            pauseDesc.textContent = '화면을 클릭하거나 실행 버튼을 눌러 계속';
             startWork();
             return;
         }
@@ -1180,7 +1961,6 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         root.classList.add('is-stopped');
         setRunning(false);
         pauseTitle.textContent = '정지됨';
-        pauseDesc.textContent = '정지 취소로 이어서 실행하거나 실행 버튼으로 처음부터 시작';
         stopButton.innerHTML = `${ICON.undo}<span>정지 취소</span>`;
         stopButton.title = '정지 취소';
         stopButton.setAttribute('aria-label', '정지 취소');
@@ -1220,8 +2000,30 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         else void root.requestFullscreen().catch(() => showError('전체화면으로 바꾸지 못했습니다'));
     };
 
-    volumeInput.value = String(current.volume);
-    volumeIcon.innerHTML = current.volume === 0 ? ICON.muted : ICON.sound;
+ let volumeDragging = false;
+ let volumeValueTimer = 0;
+ const paintVolumeValue = () => {
+ const value = Math.max(0, Math.min(100, Number(volumeInput.value) || 0));
+ volumeInput.style.setProperty('--ev-volume', `${value}%`);
+ volumeValue.value = `${value}%`;
+ // A 13px thumb crosses 59px of the 72px range track.
+ volumeValue.style.left = `${6.5 + (value / 100) * 59}px`;
+ };
+ const showVolumeValue = () => {
+ clearTimeout(volumeValueTimer);
+ paintVolumeValue();
+ volumeSlider.classList.add('is-adjusting');
+ };
+ const hideVolumeValue = (delay = 0) => {
+ clearTimeout(volumeValueTimer);
+ volumeValueTimer = window.setTimeout(() => {
+ volumeSlider.classList.remove('is-adjusting');
+ }, delay);
+ };
+
+ volumeInput.value = String(current.volume);
+ paintVolumeValue();
+ volumeIcon.innerHTML = current.volume === 0 ? ICON.muted : ICON.sound;
     volumeInput.oninput = () => {
         current.volume = Math.max(0, Math.min(100, Number(volumeInput.value) || 0));
         volumeIcon.innerHTML = current.volume === 0 ? ICON.muted : ICON.sound;
@@ -1229,15 +2031,50 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         volumeSetting.previousElementSibling.textContent = `${current.volume}%`;
         runtime?.setVolume?.(current.volume);
         persistSettings();
+ showVolumeValue();
+ if (!volumeDragging) hideVolumeValue(320);
     };
-    volumeIcon.onclick = (event) => {
+ volumeInput.addEventListener('pointerdown', () => {
+ volumeDragging = true;
+ showVolumeValue();
+ });
+ const finishVolumeDrag = () => {
+ if (!volumeDragging) return;
+ volumeDragging = false;
+ hideVolumeValue();
+ };
+ volumeInput.addEventListener('pointerup', finishVolumeDrag);
+ volumeInput.addEventListener('pointercancel', finishVolumeDrag);
+ volumeInput.addEventListener('keydown', (event) => {
+ if (['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp'].includes(event.key)) {
+ showVolumeValue();
+ }
+ });
+ volumeInput.addEventListener('keyup', () => hideVolumeValue(120));
+ volumeInput.addEventListener('blur', () => {
+ volumeDragging = false;
+ hideVolumeValue();
+ });
+let volumeAnimation = null, volumeGeneration = 0;
+const setVolumeOpen = (visible) => {
+        const ticket = ++volumeGeneration;
+        volumeAnimation?.cancel();
+        volumePopover.dataset.popupState = visible ? 'open' : 'closing';
+        volumePopover.hidden = false;
+        volumeAnimation = volumePopover.animate([
+            {opacity:visible ? 0 : 1,transform:visible ? 'translateY(5px)' : 'translateY(0)'},
+            {opacity:visible ? 1 : 0,transform:visible ? 'translateY(0)' : 'translateY(5px)'},
+        ], {duration:160,easing:'cubic-bezier(.4,0,.2,1)',fill:'both'});
+        volumeAnimation.finished.then(()=>{if(ticket === volumeGeneration){volumePopover.hidden = !visible;volumeAnimation.cancel();}}).catch(()=>{});
+        if (visible) volumeInput.focus({preventScroll:true});
+    };
+volumeIcon.onclick = (event) => {
         event.stopPropagation();
-        volumePopover.hidden = !volumePopover.hidden;
-        if (!volumePopover.hidden) volumeInput.focus({ preventScroll: true });
+        setVolumeOpen(volumePopover.hidden || volumePopover.dataset.popupState === 'closing');
     };
     volumePopover.addEventListener('pointerdown', (event) => event.stopPropagation());
     root.addEventListener('pointerdown', (event) => {
-        if (!volumeControl.contains(event.target)) volumePopover.hidden = true;
+        if (!volumeControl.contains(event.target) && !volumePopover.hidden && volumePopover.dataset.popupState !== 'closing') setVolumeOpen(false);
     }, true);
 
     // ── 입력 ─────────────────────────────────────────────────────────────
@@ -1250,19 +2087,20 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
      * 아무것도 못 하게 된다.
      */
     const wantsPointerLock = () => Boolean(runtime?.program?.usesRelativeMouse);
+    const keyboardToast = mountKeyboardToast(root, {
+        isActive: event => !disposed && canShowNumpadNotice(root, event, Boolean(booted && runtime?.running)),
+    });
 
     stageWrap.addEventListener('pointermove', (e) => {
         if (!runtime) return;
         if (runtime.input.locked) {
             // 락 중에는 clientX/Y가 멈춰 있다 — 움직임은 movementX/Y에만 있다.
             runtime.pushMouseDelta(e.movementX || 0, e.movementY || 0);
-            runtime.requestInputFrame();
-            refreshInputView();
+            runtime.requestInputFrame(360, 'pointermove');
             return;
         }
         runtime.setPointerPosition(e.clientX, e.clientY);
-        runtime.requestInputFrame();
-        refreshInputView();
+        runtime.requestInputFrame(360, 'pointermove');
     });
 
     let activeStagePointerId = null;
@@ -1312,7 +2150,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     stageWrap.addEventListener('lostpointercapture', onPointerUp);
 
     canvas.addEventListener('wheel', (e) => {
-        if (!runtime?.vm) return;
+        if (e.ctrlKey || e.metaKey || !runtime?.vm) return;
         runtime.pushWheel(e.deltaY, e.deltaX);
         runtime.requestInputFrame();
         refreshInputView();
@@ -1368,6 +2206,23 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         runtime.setPointerDown(false);
     };
     window.addEventListener('blur', onBlur);
+  // Hidden tabs must stop both clocks. Remember the VM, not just the player:
+  // replacing/stopping a project while hidden must never resurrect old playback.
+  let visibilityPlayback = null;
+  const onVisibilityChange = () => {
+    if (document.hidden) {
+      if (runtime?.running) {
+        visibilityPlayback = { runtime, vm: runtime.vm };
+        onBlur();
+        runtime.pause();
+      }
+    } else {
+      const previous = visibilityPlayback;
+      visibilityPlayback = null;
+      if (previous && previous.runtime === runtime && previous.vm === runtime?.vm && !runtime.running && !stopped && pauseOverlay.hidden && cover.hidden) runtime.start();
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
 
     const nextFrame = () => new Promise((done) => {
         let settled = false;
@@ -1394,6 +2249,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         runtime.setTurbo(current.turbo);
         runtime.setRenderQuality(current.renderQuality);
         runtime.setAxolotlMode(current.axolotlMode);
+        runtime.setPreserveLoopYield(current.preserveLoopYield === true);
         syncDororongMode();
         runtime.setVolume(current.volume);
         buildDockControls();
@@ -1403,7 +2259,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     /** 속도 조절은 작품이 올라간 뒤에만 의미가 있어서 그때 만든다. */
     function buildDockControls() {
         if (computeSelect) return;
-        computeSelect = dropdown(dockMid, '성능 프로필', COMPUTE_LEVELS,
+        computeSelect = dropdown(dockMid, '연산 단계', COMPUTE_LEVELS,
             (v) => `${v}단계`, current.computeLevel, (v) => {
                 current.computeLevel = v;
                 current.computeSetting = v;
@@ -1424,14 +2280,18 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     }
 
     function buildCoverControls(analysis) {
+        coverTierSelection?.dispose(); coverTierSelection = null;
         coverOptions.textContent = '';
-        current.computeLevel = current.computeSetting || recommendedComputeLevel(analysis);
+        current.computeLevel = current.computeSetting || recommendedComputeLevel(analysis, runtime?.program);
         runtime?.setComputeLevel(current.computeLevel);
         applyRenderMode();
         computeSelect?.select(current.computeLevel);
         settingsCompute.value = String(current.computeSetting);
         const tierLabel = el('div', 'ev-cover-tier-label', coverOptions);
-        const recommended = recommendedComputeLevel(analysis);
+        const recommended = recommendedComputeLevel(analysis, runtime?.program);
+        for (const option of settingsCompute.querySelectorAll('.ev-segment')) {
+            option.classList.toggle('is-recommended', current.computeSetting === 0 && option.querySelector('input').value === String(recommended));
+        }
         tierLabel.innerHTML = `<strong>성능 프로필</strong><span>추천값: ${recommended}단계</span>`;
         const tierRow = el('div', 'ev-cover-tier-row', coverOptions);
         const buttons = [];
@@ -1445,13 +2305,15 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         let recommend = null;
         const selectTier = (value) => {
             for (const button of buttons) button.classList.toggle('is-on', Number(button.dataset.value) === value);
+            coverTierSelection?.sync();
         };
         for (const value of COMPUTE_LEVELS) {
             const button = el('button', 'ev-cover-tier', tierRow);
             button.type = 'button';
             button.dataset.value = String(value);
             button.textContent = `${value}단계`;
-            button.title = `${value}단계 성능 프로필`;
+            button.classList.toggle('is-recommended', current.computeSetting === 0 && value === recommended);
+            button.title = `${value}단계 연산 설정`;
             button.onclick = () => {
                 current.computeLevel = value;
                 current.computeSetting = value;
@@ -1471,13 +2333,19 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
                 if (recommend) recommend.textContent = computeLevelDescription(Number(value));
             },
         };
+        coverTierSelection = movingChoice(tierRow, buttons, button => button.classList.contains('is-on'));
         selectTier(current.computeLevel);
         recommend = el('p', 'ev-cover-recommend', coverOptions);
         recommend.textContent = computeLevelDescription(current.computeLevel);
+        const autoSetting = el('button', 'ev-cover-auto-setting', coverOptions);
+        autoSetting.type = 'button'; autoSetting.textContent = `추천 ${recommended}단계 적용`;
+        autoSetting.onclick = applyRecommendedLevel;
+        tierLabel.replaceChild(autoSetting, tierLabel.lastElementChild);
+
         const dororongRow = el('label', 'ev-cover-mode', coverOptions);
         const dororongCopy = el('span', 'ev-cover-mode-copy', dororongRow);
         el('strong', '', dororongCopy).textContent = '도로롱 모드';
-        el('small', '', dororongCopy).textContent = '반복 실행 순서를 유지하면서 여러 틱을 연속 처리해 더 빠르게 실행해요. 작품에 따라 실제 속도와 화면 반응이 달라질 수 있어요.';
+        el('small', '', dororongCopy).textContent = '한 프레임의 처리 시간 안에서 여러 계산을 묶어 실행해요. ‘연속 처리’와 함께 쓰면 계산 사이 대기도 줄여요.';
         coverDororong = el('input', 'ev-setting-check ev-cover-dororong-check', dororongRow);
         coverDororong.type = 'checkbox';
         coverDororong.setAttribute('aria-label', '도로롱 모드');
@@ -1496,8 +2364,10 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     }
 
     function paintCoverStats(analysis, program, compileMs) {
-        tierChip.textContent = `Dorongi v${DORONGI_VERSION} · 티어 ${analysis.tier}`;
+        tierChip.textContent = `Dorongi v${DORONGI_VERSION} · 권장 ${recommendedComputeLevel(analysis, runtime?.program)}단계`;
         tierChip.className = `ev-chip ev-chip--t${analysis.tier}`;
+        const recommendedLevel = recommendedComputeLevel(analysis, runtime?.program);
+        diagNodes.tier.innerHTML = `${recommendedLevel}/5<span class="ev-step-scale" aria-hidden="true">${Array.from({length:5}, (_, i) => `<i${i < recommendedLevel ? ' class="is-filled"' : ''}></i>`).join('')}</span>`;
         coverStats.textContent = '';
         const rows = [
             ['호환성', '정상'],
@@ -1515,33 +2385,38 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
      * 분석 → 컴파일 → 관문. 관문이 막으면 `onFallback`으로 끝내고 무대를 만들지
      * 않는다 — WebGL 컨텍스트를 만든 뒤 버리면 그만큼 그래픽 메모리가 묶인다.
      */
-    async function bootProject(project, label, thumb) {
+    async function bootProject(project, label, thumb, generation = loadGeneration) {
+        if (disposed || generation !== loadGeneration) return;
+        resetPressureWarning();
+        fileAsk.hide();
         normalizeProject(project);
         buildVariableMonitors(project.variables);
         buildTableMonitors(project.tables);
         coverLine.textContent = 'Dorongi로 옮기는 중…';
         await nextFrame();
-        if (disposed) return;
+        if (disposed || generation !== loadGeneration) return;
 
         let result;
         try {
             result = await ensureRuntime().load(project, label);
         } catch (e) {
+            if (generation !== loadGeneration) return;
             coverLine.textContent = '';
             showError(`컴파일 실패: ${e?.message ?? e}`);
             return;
         }
-        if (disposed) return;
+        if (disposed || generation !== loadGeneration) return;
 
         const { analysis, program, compileMs } = result;
         runtime.setTessCompatibility(current.tessMode);
-        runtime.setDutCompatibility(current.dutMode);
+        applyDutEnvironment();
         syncDororongMode();
         applyEnvironment();
         applyRenderMode();
-        configureEnvironmentNotices(program);
         buildCoverControls(analysis);
         const gate = decideGate({ analysis, program, force: current.force });
+        launchWarning = gate.code === 'forced' ? '일부 블록을 건너뛰고 실행해요. 작품이 다르게 동작할 수 있어요.' : null;
+        configureEnvironmentNotices(program);
         if (!gate.run) {
             onFallback(gate.reason);
             return;
@@ -1551,9 +2426,14 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         // 읽는 순간에 받으러 가면 그 틱이 네트워크를 기다리게 된다.
         if (program.usesNickname) {
             const nickname = await fetchNickname();
-            if (disposed) return;
+            if (disposed || generation !== loadGeneration) return;
             runtime.vm?.setHostText(HOST_NICKNAME, nickname);
         }
+
+        if (disposed || generation !== loadGeneration) return;
+
+        const versionStatus = await versionCheckPromise;
+        if (disposed || generation !== loadGeneration) return;
 
         booted = true;
         coverSettings.disabled = false;
@@ -1566,29 +2446,64 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         };
         paintCoverStats(analysis, program, compileMs);
         if (thumb) coverArt.style.backgroundImage = `url("${thumb}")`;
-        coverTitle.textContent = label;
         coverDescription.textContent = '엔트리 작품을 Dorongi VM으로 더 빠르고 안정적으로 실행합니다.';
-        coverLine.textContent = gate.code === 'forced'
-            ? '미지원 블록을 제외하고 실행합니다. 작품 결과가 달라질 수 있습니다.'
-            : '호환성 검사를 통과했습니다.';
-        coverLine.classList.toggle('is-warn', gate.code === 'forced');
-        goButton.hidden = false;
-        playButton.disabled = false;
-        stopButton.disabled = false;
+
+        if (versionStatus?.required) {
+            updateBlocked = true;
+            const currentVer = versionStatus.currentVersion || DORONGI_VERSION;
+            const needVer = versionStatus.latestVersion || versionStatus.minVersion || '';
+            coverUpdateTitle.textContent = needVer
+                ? `업데이트가 필요합니다 (v${currentVer} → v${needVer})`
+                : '업데이트가 필요합니다';
+            coverUpdateBody.textContent = versionStatus.message
+                || '이전 버전의 Dorongi에서는 작품을 실행할 수 없습니다. 최신 버전으로 업데이트해 주세요.';
+            if (versionStatus.storeUrl) {
+                try {
+                    const parsed = new URL(versionStatus.storeUrl);
+                    if (parsed.protocol === 'https:') {
+                        coverUpdateLink.href = parsed.href;
+                        coverUpdateLink.hidden = false;
+                    }
+                } catch {
+                    coverUpdateLink.hidden = true;
+                }
+            } else {
+                coverUpdateLink.hidden = true;
+            }
+            coverUpdate.hidden = false;
+            coverLine.textContent = '버전이 맞지 않아 실행이 잠겼습니다. 업데이트 후 다시 시도해 주세요.';
+            coverLine.classList.add('is-warn');
+            goButton.hidden = true;
+            goButton.disabled = true;
+            playButton.disabled = true;
+            stopButton.disabled = true;
+        } else {
+            updateBlocked = false;
+            coverUpdate.hidden = true;
+            coverLine.textContent = gate.code === 'forced'
+                ? '미지원 블록을 제외하고 실행합니다. 작품 결과가 달라질 수 있습니다.'
+                : '호환성 검사를 통과했습니다.';
+            coverLine.classList.toggle('is-warn', gate.code === 'forced');
+            goButton.disabled = false;
+            goButton.hidden = false;
+            playButton.disabled = false;
+            stopButton.disabled = false;
+        }
         // 컴파일과 자산 준비까지만 끝낸다. 작품 로직은 사용자가 가운데 시작
         // 버튼을 누른 뒤에만 돈다. 표지에서 실행 예산을 고를 시간도 보장한다.
         root.classList.add('is-idle');
     }
 
     async function load() {
+        const generation = ++loadGeneration;
         // Prefer the exact project already held by the Entry editor. This keeps
         // unsaved edits and imported projects and avoids a server round trip.
         const live = await readCurrentEntryProject(projectId);
-        if (disposed) return;
+        if (disposed || generation !== loadGeneration) return;
         if (live) {
             root.dataset.eniwanvmSource = live.source;
             const pageThumb = thumbUrl(document.querySelector('meta[property="og:image"]')?.content);
-            await bootProject(live.project, live.name, pageThumb);
+            await bootProject(live.project, live.name, pageThumb, generation);
             return;
         }
 
@@ -1596,11 +2511,12 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         try {
             work = await fetchWork(projectId, groupId);
         } catch (e) {
+            if (generation !== loadGeneration) return;
             coverLine.textContent = '';
             showError(e?.message ?? String(e));
             return;
         }
-        if (disposed) return;
+        if (disposed || generation !== loadGeneration) return;
         root.dataset.eniwanvmSource = 'server';
 
         // graphql이 주는 모양은 `.ent` 안의 project.json과 같다 — 변환기가 필요 없다.
@@ -1612,12 +2528,40 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
                 variables: work.variables,
                 functions: work.functions,
                 scenes: work.scenes,
+        tables: work.tables,
             },
             String(work.name ?? projectId),
             thumbUrl(work.thumb),
+            generation,
         );
     }
 
+    transitionLayer(cover, true, coverCard);
+    let restoreNativeLayout = () => {};
+    const bindNativeLayout = () => {
+        restoreNativeLayout();
+        const host = root.parentElement, wrapper = host?.parentElement;
+        const frame = wrapper && Array.from(wrapper.children).find(node => node.tagName === 'IFRAME');
+        if (!host?.classList.contains('ev-host') || !frame) return;
+        const oldHeight = wrapper.style.height, oldFrameHeight = frame.style.height;
+        const update = () => {
+            if (root.classList.contains('is-full')) return;
+            const width = wrapper.clientWidth;
+            if (!width) return;
+            const height = width * 9 / 16;
+            wrapper.style.height = `${height + dock.getBoundingClientRect().height}px`;
+            frame.style.height = `${height}px`;
+        };
+        const observer = new ResizeObserver(update);
+        observer.observe(wrapper); observer.observe(dock);
+        update();
+        restoreNativeLayout = () => {
+            observer.disconnect();
+            wrapper.style.height = oldHeight; frame.style.height = oldFrameHeight;
+            restoreNativeLayout = () => {};
+        };
+    };
+    bindNativeLayout();
     void load();
 
     // ── 바깥에서 쓰는 것 ─────────────────────────────────────────────────
@@ -1634,13 +2578,18 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         attach(nextHost) {
             if (disposed || !nextHost || root.parentElement === nextHost) return;
             nextHost.appendChild(root);
+            bindNativeLayout();
+        },
+        reloadLocal() {
+            if (!disposed) void load();
         },
 
         setSettings(next) {
             current.force = next.force;
+            forceToggle.checked = current.force === true;
             if (next.computeLevel !== current.computeSetting) {
                 current.computeSetting = next.computeLevel;
-                const level = next.computeLevel || recommendedComputeLevel(runtime?.analysis);
+                const level = next.computeLevel || recommendedComputeLevel(runtime?.analysis, runtime?.program);
                 current.computeLevel = level;
                 runtime?.setComputeLevel(level);
                 applyRenderMode();
@@ -1653,8 +2602,13 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
                 speedSelect?.select(next.turbo);
                 coverTurbo?.select(next.turbo);
             }
+            settingsCompute.value = String(current.computeSetting);
+            settingsTurbo.value = String(current.turbo);
             current.dororongMode = next.dororongMode === true;
             syncDororongMode();
+            current.preserveLoopYield = next.preserveLoopYield === true;
+            preserveLoopYieldToggle.value = current.preserveLoopYield ? 'keep' : 'fast';
+            runtime?.setPreserveLoopYield?.(current.preserveLoopYield);
             current.axolotlMode = next.axolotlMode === true;
             axolotlModeToggle.checked = current.axolotlMode;
             runtime?.setAxolotlMode(current.axolotlMode);
@@ -1681,14 +2635,14 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             paintCoverBoost();
             current.tessMode = next.tessMode;
             tessModeSelect.value = current.tessMode;
-            current.dutMode = next.dutMode === true;
-            dutModeToggle.checked = current.dutMode;
+            current.dutMode = ['auto', 'on', 'off'].includes(next.dutMode) ? next.dutMode : next.dutMode === true ? 'on' : next.dutMode === false ? 'off' : 'auto';
+            dutModeSelect.value = current.dutMode;
             current.diagnostics = next.diagnostics === true;
             diagnosticsToggle.checked = current.diagnostics;
             root.classList.toggle('show-diagnostics', current.diagnostics);
             if (Number.isFinite(Number(next.volume)) && Number(next.volume) !== current.volume) {
                 current.volume = Math.max(0, Math.min(100, Math.round(Number(next.volume))));
-                volumeInput.value = String(current.volume);
+                volumeInput.value = String(current.volume); paintVolumeValue();
                 volumeSetting.value = String(current.volume);
                 volumeSetting.previousElementSibling.textContent = `${current.volume}%`;
                 volumeIcon.innerHTML = current.volume === 0 ? ICON.muted : ICON.sound;
@@ -1697,12 +2651,17 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             forceToggle.checked = current.force === true;
             applyEnvironment();
             runtime?.setTessCompatibility(current.tessMode);
-            runtime?.setDutCompatibility(current.dutMode);
+            applyDutEnvironment();
+            updateSettingsSummary();
         },
 
         dispose() {
             if (disposed) return;
             disposed = true;
+            fileAsk.dispose();
+            keyboardToast.dispose();
+            computeSelection.dispose(); coverTierSelection?.dispose(); clearTimeout(overviewMotionTimer);
+            for (const value of [...summaryValues, ...modeSummaryValues, ...reportedSummaryValues]) value._evCountAnimations?.forEach(animation => animation.cancel());
             document.removeEventListener('fullscreenchange', onFullscreen);
             document.removeEventListener('pointerlockchange', onLockChange);
             document.removeEventListener('pointerlockerror', onLockError);
@@ -1711,8 +2670,13 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             window.removeEventListener('pointercancel', onPointerUp);
             stageWrap.removeEventListener('lostpointercapture', onPointerUp);
             window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      visibilityPlayback = null;
+            for (const state of layerTransitions.values()) state.animations.forEach(animation => animation.cancel());
+            layerTransitions.clear();
             runtime?.dispose();
             runtime = null;
+            restoreNativeLayout();
             root.remove();
         },
     };

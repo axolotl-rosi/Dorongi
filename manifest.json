@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Dorongi",
-  "version": "4.0.0",
+  "version": "5.10.4",
   "description": "엔트리 작품을 Eniwan의 고속 실행기 Dorongi로 변환해 그 자리에서 실행합니다.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -17,20 +17,46 @@
       "32": "icons/icon-32.png"
     }
   },
-  "permissions": ["storage"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "storage"
+  ],
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; style-src 'self'"
   },
-  "host_permissions": ["https://playentry.org/*"],
-  "content_scripts": [{
-    "matches": ["https://playentry.org/*"],
-    "exclude_matches": ["https://playentry.org/iframe/*"],
-    "js": ["content.js"],
-    "run_at": "document_start",
-    "all_frames": false
-  }],
-  "web_accessible_resources": [{
-    "resources": ["page/*", "vendor/*", "player.css", "Dorongi.png"],
-    "matches": ["https://playentry.org/*"]
-  }]
+  "host_permissions": [
+    "https://playentry.org/*",
+    "https://raw.githubusercontent.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://playentry.org/*"
+      ],
+      "exclude_matches": [
+        "https://playentry.org/iframe/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "page/*",
+        "vendor/*",
+        "player.css",
+        "Dorongi.png"
+      ],
+      "matches": [
+        "https://playentry.org/*"
+      ]
+    }
+  ],
+  "version_name": "5.10.4"
 }

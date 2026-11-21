@@ -18,6 +18,11 @@ export const INSTR_WORDS = 4;
 // ── 제어 ────────────────────────────────────────────────────────────────
 export const OP_HALT = 0;        // 스레드 종료
 export const OP_YIELD = 1;       // 이 틱 끝 — 다음 틱에 이 다음 명령부터
+// OP_YIELD.a flag: Entry inserts a scheduler boundary after every finite loop
+// iteration, while DutScript compiles the same loop as synchronous JS.
+export const YIELD_DUT_FINITE_LOOP = 1;
+// Bounded cumulative pen scan: may batch only in an explicit acceleration mode.
+export const YIELD_PEN_SCAN = 2;
 export const OP_JMP = 2;         // a=대상
 export const OP_JZ = 3;          // a=조건reg b=대상 (거짓이면 점프)
 export const OP_JNZ = 4;         // a=조건reg b=대상
@@ -213,6 +218,8 @@ export const OP_STOPBGM = 156;
 export const OP_BROADCASTWAIT = 157;  // a=message idx — 수신 스레드가 끝날 때까지 대기
 export const OP_NEIGHBORSCENE = 158;  // a=+1 next / -1 prev
 export const OP_TABLEVISIBLE = 159;   // a=table b=0 close / 1 table / 2 chart
+export const OP_BOOLSTR = 160;        // a=dst b=src — Entry get_boolean_value 표준 문자열 ("TRUE"/"FALSE")
+export const OP_RUNTIMEFAULT = 161;   // a=diagnostic string index; fail only if reached
 
 // OP_DATE 필드 번호. 엔진 `get_date`와 같은 순서·같은 보정이다
 // (월은 +1, **요일은 0~6 그대로** — 엔진이 `getDay()`를 보정 없이 돌려준다).
@@ -316,7 +323,11 @@ export const HOST_DEVICE_TYPE = 19; // 0 desktop / 1 tablet / 2 mobile
 export const HOST_TOUCH_SUPPORTED = 20;
 // TessVM 호환 프로필에서만 1. Dorongi 식별은 HOST_IS_ENIWAN이 담당한다.
 export const HOST_IS_TESSVM = 21;
-export const HOST_SLOTS = 22;
+export const HOST_GIVEN_FILE = 22;
+export const HOST_GIVEN_FILE_NAME = 23;
+export const HOST_ASK_STATUS = 24;
+export const HOST_RESOURCES_READY = 25; // internal archive-loader readiness bridge
+export const HOST_SLOTS = 26;
 
 /**
  * **숫자가 아니라 문자**를 담는 슬롯.
@@ -332,6 +343,9 @@ export const HOST_IS_STRING = (() => {
     mask[HOST_CURSOR] = 1;
     mask[HOST_ASK] = 1;
     mask[HOST_ANSWER] = 1;
+    mask[HOST_GIVEN_FILE] = 1;
+    mask[HOST_GIVEN_FILE_NAME] = 1;
+    mask[HOST_ASK_STATUS] = 1;
     mask[HOST_NICKNAME] = 1;
     return mask;
 })();
@@ -403,6 +417,8 @@ export const OP_NAMES = (() => {
         OP_LT_LL, OP_GT_LL, OP_LE_LL, OP_GE_LL, OP_LISTGET_L, OP_LISTSET_LL,
         OP_TABLECOEFF, OP_TABLELOOKUP, OP_OBJECTCLICKED, OP_POINTTO,
         OP_BGM, OP_STOPBGM, OP_BROADCASTWAIT, OP_NEIGHBORSCENE, OP_TABLEVISIBLE,
+        OP_BOOLSTR,
+        OP_RUNTIMEFAULT,
     OP_TOUCHING,
     })) names[v] = k.slice(3);
     return names;
