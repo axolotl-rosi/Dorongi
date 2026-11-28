@@ -78,6 +78,17 @@ export function performanceProfile(level) {
     return PERFORMANCE_PROFILES[index];
 }
 
+/** Signed UI speed: -N is N times slower; zero is normal speed. */
+export function normalizeTurboSetting(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n === 0) return 1;
+    return Math.sign(n) * Math.max(1, Math.min(16, Math.abs(n)));
+}
+export function turboFactor(value) {
+    const speed = normalizeTurboSetting(value);
+    return speed < 0 ? 1 / -speed : speed;
+}
+
 export function stableOptimizerReport(profile, { dororongMode = false, axolotlMode = false, turbo = 1, workerVm = false } = {}) {
     return {
         level: profile.level,
@@ -745,6 +756,7 @@ export class EniwanRuntime {
             return base[method](...args);
         };
         this.sink = {
+            extensionRead: hooks.extensionRead,
             line: penCall('line'),
             fill: penCall('fill'),
             stamp: (x, y, thickness, color, alpha, entity) => {
@@ -845,7 +857,6 @@ export class EniwanRuntime {
         this.axolotlMode = false;
         this._dororongBatchActive = false;
         this._dororongBatchesRun = 0;
-        this.tessScrollPending = false;
         // 일반 모드는 Entry의 반복 프레임 경계를 보존한다. 명시적인
         // fast-loop marker만 컴파일러가 동기 반복으로 내린다.
         this.preserveLoopYield = true;
@@ -934,7 +945,18 @@ export class EniwanRuntime {
 
     /** project.json을 분석 → 컴파일 → VM 생성. 실행은 start()에서. */
     async load(project, filename = '') {
+        const generation = this._loadGeneration = (this._loadGeneration || 0) + 1;
+        const assertCurrent = () => {
+            if (this._disposed || generation !== this._loadGeneration) throw new Error('Dorongi load cancelled');
+        };
+        assertCurrent();
         this.stop();
+        // Project data is not a trusted JavaScript module. A hash supplied by
+        // the same project is an integrity check, not an execution authority.
+        // Normal block compilation and installed game modules remain available.
+        if (project?.eniwanGame?.type === 'feed-grow-fish' && project.eniwanGame.bundle?.moduleSource) {
+            throw new Error('작품에 포함된 JavaScript 모듈은 실행할 수 없습니다. 엔트리 블록 또는 설치된 엔진을 사용하는 작품으로 변환해 주세요.');
+        }
         this._hasStarted = false;
         this._nativeSlowTickSamples = 0;
         this._lastContinuationTick = 0;
@@ -952,7 +974,8 @@ export class EniwanRuntime {
             dutProfile: this.dutProfile,
             dutCompatibility: this.dutStartupProbeOnly ? false : this.dutCompatibility,
         });
-        this.textures.collectAlphaMasks = Boolean(this.program.usesTouching);
+        this.textures.collectAlphaMasks = this.program.usesTouching
+            || this.program.threads.some(thread => thread.event === 'when_object_click' || thread.event === 'when_object_click_canceled');
         this.compileMs = performance.now() - t0;
         this._hasSamplingQuota = this.program.functions.some(fn => fn.nativeSamplingQuota && fn.nativeSource);
         if (this.objPreview) this.objPreview.dispose();
@@ -993,30 +1016,9 @@ export class EniwanRuntime {
         this.setTessCompatibility(this.tessCompatibilityMode);
         if (project && project.eniwanGame && project.eniwanGame.type === 'feed-grow-fish') {
             if (this.nativeRenderer) this.nativeRenderer.dispose();
-            let GameClass = FeedGrowGame;
-            let RendererClass = FeedGrowRenderer;
+            const GameClass = FeedGrowGame;
+            const RendererClass = FeedGrowRenderer;
             this.nativeBundleOrigin = 'installed-module';
-            const bundle = project.eniwanGame.bundle;
-            if (bundle?.format === 'eniwan-esm-v1' && bundle.moduleSource) {
-                const bytes = new TextEncoder().encode(bundle.moduleSource);
-                if (bundle.sha256 && globalThis.crypto?.subtle) {
-                    const hash = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-                    const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
-                    if (actual !== bundle.sha256) throw new Error(`EniwanGame bundle checksum mismatch: ${actual}`);
-                }
-                const url = URL.createObjectURL(new Blob([bytes], { type: 'text/javascript' }));
-                try {
-                    const embedded = await import(url);
-                    if (typeof embedded.FeedGrowGame !== 'function' || typeof embedded.FeedGrowRenderer !== 'function') {
-                        throw new Error('EniwanGame bundle does not export FeedGrowGame/FeedGrowRenderer');
-                    }
-                    GameClass = embedded.FeedGrowGame;
-                    RendererClass = embedded.FeedGrowRenderer;
-                    this.nativeBundleOrigin = 'embedded-ent';
-                } finally {
-                    URL.revokeObjectURL(url);
-                }
-            }
             this.nativeGame = new GameClass(project.eniwanGame.options || {});
             this.nativeRenderer = new RendererClass(this.gl);
             // Dashboard text/HUD stays compatible with the existing Entry text bridge.
@@ -1034,6 +1036,7 @@ export class EniwanRuntime {
         // 그 프레임은 빈 자리로 지나가고, 1초짜리 연출은 절반이 날아간다.
         // 실패해도 작품은 돌린다 — 못 받은 주소는 보고에 남는다(조용한 빈 화면 금지).
         await this.textures.resolveTwinPictures(this.vm.objects);
+        assertCurrent();
         const srcs = pictureSources(this.vm.objects);
         const soundSrcs = soundSources(this.vm.objects);
         this.sounds.primeBlobSources(soundSrcs);
@@ -1066,6 +1069,7 @@ export class EniwanRuntime {
                 : Promise.resolve({ loaded: 0, failed: 0 }),
             loaderSoundSrcs.length ? this.sounds.preload(loaderSoundSrcs) : Promise.resolve({ loaded: 0, failed: 0 }),
         ]);
+        assertCurrent();
         this.vm.setResourcesReady(loaderSoundResult.failed === 0 && loaderSoundResult.loaded === loaderSoundSrcs.length);
         eagerSoundResult.loaded += loaderSoundResult.loaded;
         eagerSoundResult.failed += loaderSoundResult.failed;
@@ -1138,6 +1142,7 @@ export class EniwanRuntime {
         this.startedAt = performance.now();
         // 멈춰 있던 동안의 시간이 한꺼번에 밀려 들어오지 않게 시계를 끊는다.
         this.vm.lastNowMs = -1;
+        this.workerClient?.post('SET_OPTIONS', { resetClock: true });
         this.gameLastNow = performance.now();
         this.lastSampleAt = performance.now();
         this._initialSampleDone = false;
@@ -1240,7 +1245,7 @@ export class EniwanRuntime {
     }
 
     async _initWorkerVm() {
-        if (!this.program || this.workerClient) return;
+        if (!this.program || this.workerClient || this.program.usesExtensionRead || this.program.usesTessVM) return;
         try {
             let worker = null;
             if (typeof Worker !== 'undefined') {
@@ -1308,8 +1313,9 @@ export class EniwanRuntime {
     }
 
     setTurbo(multiplier) {
-        this.turbo = Math.max(1, Math.min(16, Number(multiplier) || 1));
+        this.turbo = turboFactor(multiplier);
         if (this.vm) this.vm.tickMultiplier = this.turbo;
+        this.workerClient?.post('SET_OPTIONS', { tickMultiplier: this.turbo });
         if (typeof this._updateOptimizerReport === 'function') this._updateOptimizerReport();
     }
 
@@ -1399,7 +1405,7 @@ export class EniwanRuntime {
     setRenderQuality(mode = 'auto') {
         const allowed = new Set(['auto', '1', '0.75', '0.5']);
         this.renderQualityMode = allowed.has(String(mode)) ? String(mode) : 'auto';
-        const next = this.renderQualityMode === 'auto' ? this.renderScale
+        const next = this.renderQualityMode === 'auto' ? 1
             : Number(this.renderQualityMode);
         this._qualitySlowSamples = 0;
         this._qualityFastSamples = 0;
@@ -1444,6 +1450,7 @@ export class EniwanRuntime {
         if (!this.vm) return;
         const enabled = this.tessCompatibilityMode === 'on'
             || (this.tessCompatibilityMode === 'auto' && this.program?.usesTessVM === true);
+        if (enabled !== this.vm.tessCompatibility) this.vm.clearTessInput();
         this.vm.tessCompatibility = enabled;
         this.vm.host[HOST_IS_TESSVM] = enabled ? 1 : 0;
     }
@@ -1490,18 +1497,25 @@ export class EniwanRuntime {
         // NaN이 한 번 들어가면 누적값이 영구히 NaN이 되고 시점이 사라진다.
         if (Number.isFinite(x)) this.input.deltaX += x;
         if (Number.isFinite(y)) this.input.deltaY += y;
+        if (this.vm?.tessCompatibility && this.program?.usesTessMotion) {
+            const {scale, scaleY} = this.stageToCss(0, 0);
+            this.vm.queueTessMotion((Number.isFinite(x) ? x : 0) / (scale || 1),
+                -(Number.isFinite(y) ? y : 0) / (scaleY || scale || 1));
+        }
     }
 
     /** 휠 누적량. `deltaY`/`deltaX`를 그대로 넘긴다(위로 굴리면 음수). */
-    pushWheel(delta, deltaX = 0) {
+    pushWheel(delta, deltaX = 0, deltaMode = 0) {
         const d = Number(delta);
-        const tess = this.vm?.tessCompatibility === true;
-        if (Number.isFinite(d)) this.input.wheel += tess ? -d / 100 : d;
         const dx = Number(deltaX);
-        if (Number.isFinite(dx)) this.input.wheelX += tess ? dx / 100 : dx;
-        if (tess && ((Number.isFinite(d) && d !== 0) || (Number.isFinite(dx) && dx !== 0))) {
-            this.tessScrollPending = true;
+        if (Number.isFinite(d)) this.input.wheel += d;
+        if (Number.isFinite(dx)) this.input.wheelX += dx;
+        if (this.vm?.tessCompatibility && this.program?.usesTessScroll && this.running) {
+            const units = deltaMode === 1 ? 3 : deltaMode === 2 ? 1 : 100;
+            this.vm.queueTessScroll((Number.isFinite(dx) ? dx : 0) / units, -(Number.isFinite(d) ? d : 0) / units);
+            return true;
         }
+        return false;
     }
 
     // ── 브라우저 쪽 확장 (클립보드·커서·포인터 락) ────────────────────────
@@ -1590,6 +1604,7 @@ export class EniwanRuntime {
         if (!this.input.locked) {
             this.input.deltaX = 0;
             this.input.deltaY = 0;
+            this.vm?.clearTessMotion();
         }
     }
 
@@ -1691,6 +1706,7 @@ export class EniwanRuntime {
             x: cssVp.x + ((stageX + STAGE_WIDTH / 2) / STAGE_WIDTH) * cssVp.w,
             y: cssVp.y + ((STAGE_HEIGHT / 2 - stageY) / STAGE_HEIGHT) * cssVp.h,
             scale: cssVp.w / STAGE_WIDTH,
+            scaleY: cssVp.h / STAGE_HEIGHT,
         };
     }
 
@@ -1807,17 +1823,20 @@ export class EniwanRuntime {
         // Continuous coordinates/deltas are already delivered synchronously and
         // consumed by the regular rAF/Worker loop. Extending a 360ms VM pulse on
         // every pointermove adds unrelated compute even to mouse-free projects.
-        // Keep the existing immediate cheap GPU preview path for OBJ dragging.
-        if (reason === 'pointermove' && !this.objPreview?.dragging) return;
+        // OBJ pointer events already update the retained mesh's orientation.
+        // Render it at the configured display cadence, not from an additional
+        // event/timer clock. Interactive paints also update lastRenderAt and
+        // can otherwise starve every regular rAF under a high polling mouse.
+        if (this.objPreview?.dragging && this.vm?.sceneReadyForPresentation?.() !== false) {
+            if (this.interactionTimer) clearTimeout(this.interactionTimer);
+            this.interactionTimer = 0;
+            return;
+        }
+        if (reason === 'pointermove') return;
         const now = performance.now();
         this.interactionUntil = Math.max(this.interactionUntil, now + durationMs);
-        // Only the cheap GPU preview runs inside a pointer handler. Executing
-        // the full VM here delays the next pointer events with obsolete input.
-        // The queued pulse coalesces them and reads the newest host position.
-        if (this.objPreview?.dragging && !this._inFrame && now - this.lastInteractiveAt >= 8) {
-            this.lastInteractiveAt = now;
-            this._runFrame(now, true);
-        }
+        // Discrete click/key/release work remains coalesced and reads the
+        // newest host position without synchronously executing the full VM.
         if (this.interactionTimer) return;
         const pulse = () => {
             this.interactionTimer = 0;
@@ -2129,7 +2148,8 @@ export class EniwanRuntime {
     }
 
     _presentPendingPenFrame(now) {
-        if (!this._pendingPenPresentation || this.vm?.tickInProgress) return;
+        if (!this._pendingPenPresentation || this.vm?.tickInProgress
+            || this.vm?.sceneReadyForPresentation?.() === false) return;
         this._pendingPenPresentation = false;
         this.renderStaticFrame();
         this.lastDrawAt = now;
@@ -2231,6 +2251,7 @@ export class EniwanRuntime {
      * 일어났을 때 현재 상태를 즉시 화면에 다시 그린다.
      */
     renderStaticFrame() {
+        if (this.vm?.sceneReadyForPresentation?.() === false) return false;
         this._resizeBackingStore();
         this.openFills?.sync(this.vm, this._penSize().w, this._penSize().h);
         this._clearCanvas();
@@ -2301,7 +2322,7 @@ export class EniwanRuntime {
         const vm = this.vm;
         const continued = vm?.tickInProgress === true;
         const scanPending = vm?.penScanBatchPending && vm.penScanBatchEnabled;
-        if (!this.running || this._penScanTaskPending || (!continued && !scanPending)
+        if (!this.running || this.objPreview?.dragging || this._penScanTaskPending || (!continued && !scanPending)
             || !(this.dororongMode || this.axolotlMode)
             || this.workerClient?.ready || this.renderHz > 0
             || (!continued && vm.penScanLastUnitMs > 8)
@@ -2312,7 +2333,7 @@ export class EniwanRuntime {
             const channel = new MessageChannel();
             channel.port1.onmessage = () => {
                 this._penScanTaskPending = false;
-                if (!this.running || !(this.vm?.penScanBatchPending || this.vm?.tickInProgress)
+                if (!this.running || this.objPreview?.dragging || !(this.vm?.penScanBatchPending || this.vm?.tickInProgress)
                     || !(this.dororongMode || this.axolotlMode)) return;
                 // A queued task may arrive late. Recheck at dispatch.
                 const work = this._continuationWorkBudget();
@@ -2344,6 +2365,9 @@ export class EniwanRuntime {
     }
 
     _runFrame = (now, interactive = false, taskWorkMs = 0) => {
+        // A pending computation task is not another OBJ display callback.
+        // Resume its authoritative VM work after release, as on ordinary drag.
+        if (taskWorkMs > 0 && this.objPreview?.dragging) return;
         if (!this._beginFrame(now, interactive, taskWorkMs)) return;
 
         const frameStart = performance.now();
@@ -2401,11 +2425,6 @@ export class EniwanRuntime {
             this.vm.pushHostDelta(
                 this.input.deltaX, this.input.deltaY, this.input.wheel, this.input.wheelX,
             );
-            if (this.tessScrollPending) {
-                const scrollMessage = this.program?.messages?.indexOf('$SCROLL') ?? -1;
-                if (scrollMessage >= 0) this.vm.wake('when_message_cast', -1, scrollMessage);
-                this.tessScrollPending = false;
-            }
             this.input.deltaX = 0;
             this.input.deltaY = 0;
             this.input.wheel = 0;
@@ -2418,7 +2437,7 @@ export class EniwanRuntime {
             // edges and final coordinates intact, but spend drag frames solely on
             // presenting the VBO. The authoritative VM resumes after release and
             // rebuilds one clean pen frame before the preview is handed back.
-            if (this.objPreview?.dragging) {
+            if (this.objPreview?.dragging && this.vm?.sceneReadyForPresentation?.() !== false) {
                 const renderStart = performance.now();
                 const previewPainted = this._paintObjPreview(true);
                 if (previewPainted) {
@@ -2536,6 +2555,14 @@ export class EniwanRuntime {
         this.applyHostWrites();
         const logicEnd = performance.now();
         this._finishPenLayer();
+
+        // A scene switch wakes startup handlers on the next logical tick. Do
+        // not expose serialized visibility/layers before those handlers run.
+        if (this.vm.sceneReadyForPresentation?.() === false) {
+            this.ticksRun += ticks;
+            this._sample(frameStart, logicEnd - logicStart, 0, now);
+            return;
+        }
 
         // A still-running logical tick leaves the pen backbuffer halfway
         // through a renderer. Keep the previous complete frame visible. Do
@@ -2698,6 +2725,9 @@ export class EniwanRuntime {
     }
 
     dispose() {
+        if (this._disposed) return;
+        this._disposed = true;
+        this._loadGeneration = (this._loadGeneration || 0) + 1;
         this._canvasResizeObserver?.disconnect();
         this.openFills?.dispose();
         if (this.pixelSurfaceTexture) this.gl.deleteTexture(this.pixelSurfaceTexture);
@@ -2710,7 +2740,7 @@ export class EniwanRuntime {
         for (const layer of this.penLayers.values()) layer.dispose();
         this.penLayers.clear();
         this.textures.dispose();
-        if (this.workerClient) this.workerClient.dispose();
+        this.workerClient?.terminate();
     }
 }
 

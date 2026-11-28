@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Dorongi",
-  "version": "5.10.4",
+  "version": "5.10.27",
   "description": "엔트리 작품을 Eniwan의 고속 실행기 Dorongi로 변환해 그 자리에서 실행합니다.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -43,6 +43,16 @@
       ],
       "run_at": "document_start",
       "all_frames": false
+    },
+    {
+      "matches": [
+        "https://playentry.org/iframe/*"
+      ],
+      "js": [
+        "iframe-toggle.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
     }
   ],
   "web_accessible_resources": [
@@ -51,6 +61,13 @@
         "page/*",
         "vendor/*",
         "player.css",
+        "controls.css",
+        "icons/dorongi_play_btn.png",
+        "icons/dorongi_pause_btn.png",
+        "icons/dorongi_stop_btn.png",
+        "icons/dorongi_play_icon.png",
+        "icons/dorongi_pause_icon.png",
+        "icons/dorongi_stop_icon.png",
         "Dorongi.png"
       ],
       "matches": [
@@ -58,5 +75,5 @@
       ]
     }
   ],
-  "version_name": "5.10.4"
+  "version_name": "5.10.27"
 }

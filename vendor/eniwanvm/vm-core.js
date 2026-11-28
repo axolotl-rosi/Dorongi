@@ -19,7 +19,7 @@ import { numericIslandWork } from './numeric-islands.js';
 
 import {
     INSTR_WORDS,
-    OP_HALT, OP_YIELD, YIELD_DUT_FINITE_LOOP, YIELD_PEN_SCAN, OP_JMP, OP_JZ, OP_JNZ, OP_CALL, OP_RET,
+    OP_HALT, OP_YIELD, YIELD_DUT_FINITE_LOOP, YIELD_PEN_SCAN, YIELD_TABLE_ASYNC, OP_JMP, OP_JZ, OP_JNZ, OP_CALL, OP_RET,
     OP_CONST, OP_CONSTSTR, OP_MOV, OP_LOADVAR, OP_STOREVAR, OP_ADDVAR, OP_LOADHOST,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_QUOT, OP_UNARY, OP_ATAN2, OP_RAND, OP_CONCAT,
     OP_LT, OP_GT, OP_EQ, OP_NE, OP_LE, OP_GE, OP_AND, OP_OR, OP_NOT, OP_BOOLSTR,
@@ -36,7 +36,8 @@ import {
     HOST_MOUSE_DX, HOST_MOUSE_DY, HOST_WHEEL, HOST_POINTER_LOCKED,
     HOST_DEPTH, HOST_DEPTH_TEST, HOST_SLOTS, HOST_CONSUME_ON_READ,
     HOST_IS_ENIWAN, HOST_IS_TESSVM, HOST_SCROLL_X, HOST_CURSOR,
-    HOST_IS_STRING, HOST_WRITE_ACTIONS, HOST_RESOURCES_READY, OP_RUNTIMEFAULT,
+    HOST_TESS_DELTA_X, HOST_TESS_DELTA_Y, HOST_TESS_SCROLL_X, HOST_TESS_SCROLL_Y,
+    HOST_IS_STRING, HOST_WRITE_ACTIONS, HOST_RESOURCES_READY, OP_RUNTIMEFAULT, OP_TABLESAVE, OP_CLUSTER, OP_EXTENSION_READ,
     OP_SETENTX, OP_SETENTY, OP_MOVEDIR, OP_SETROT, OP_ADDROT, OP_SETDIR, OP_ADDDIR,
     OP_SETSIZE, OP_ADDSIZE, OP_SETVISIBLE, OP_SETEFFECT, OP_ADDEFFECT,
     OP_SETSHAPE, OP_NEXTSHAPE, OP_FLIP, OP_LOADENT, OP_LOADLOCAL,
@@ -62,7 +63,7 @@ import {
     TIMER_START, TIMER_STOP, TIMER_RESET,
     ZORDER_FRONT, ZORDER_FORWARD, ZORDER_BACKWARD, ZORDER_BACK,
     DIALOG_THINK, DIALOG_REMOVE,
-    HOST_ASK, HOST_ANSWER, HOST_GIVEN_FILE, HOST_GIVEN_FILE_NAME, HOST_ASK_STATUS, HOST_NICKNAME,
+    HOST_ASK, HOST_ANSWER, HOST_GIVEN_FILE, HOST_GIVEN_FILE_NAME, HOST_GIVEN_FILE_TYPE, HOST_ASK_STATUS, HOST_NICKNAME,
     EF_COLOR, EF_BRIGHTNESS, EF_TRANSPARENCY,
     ENT_X, ENT_Y, ENT_ROTATION, ENT_DIRECTION, ENT_SIZE, ENT_PICTURE_INDEX, ENT_PICTURE_NAME,
     OP_NAMES,
@@ -278,10 +279,12 @@ export const nullSink = {
  * 채우기 진행 상태(`filling`/`path`)도 여기 있다: 복제본마다 자기 채우기가
  * 따로 돌기 때문에 VM 전역에 하나만 두면 서로의 경로를 밟는다.
  */
+const DEFAULT_STROKE_COLOR = '#ff0000';
+
 function newPen() {
     return {
         down: false, x: 0, y: 0, thickness: 1,
-        color: '#ffffff', opacity: 0,
+        color: DEFAULT_STROKE_COLOR, opacity: 0,
         fillColor: '#ffffff', fillOpacity: 0,
         filling: false, path: [],
     };
@@ -308,11 +311,13 @@ export class EniwanVM {
         this._nativeSinTable = TRIG_TABLE[UN_SIN];
         this._nativeCosTable = TRIG_TABLE[UN_COS];
         this.sink = options.sink || nullSink;
+        this.extensionRequests = new Map();
         this.logicHz = options.logicHz || 60;
         this.resourcesReady = options.resourcesReady === true;
         this.tickMultiplier = 1;
         // Explicit maximum-throughput mode. Normal execution stays tied to
-        // project time; this opt-in mode may run ahead and skip waits.
+        // project time; this opt-in mode may batch implicit loop boundaries.
+        // Explicit time/sound waits remain part of the program in every mode.
         this.axolotlMode = options.axolotlMode === true;
         this.penScanBatchEnabled = false;
         this.penScanBatchPending = false;
@@ -416,6 +421,10 @@ export class EniwanVM {
 
         this.listGrowthThisTick = new Int32Array(program.lists.length);
         this.tables = [];
+        this.tableSearchCache = new WeakMap();
+        this.tableColumnCache = new WeakMap();
+        this.tableCellCache = new WeakMap();
+        this.savedTables = new Map();
         this.tableVisible = new Int8Array((program.tables || []).length);
         this.tableVisibleTicks = new Int32Array((program.tables || []).length);
         this.clickedObject = -1;
@@ -456,6 +465,7 @@ export class EniwanVM {
             ? program.scenes : [{ id: '', name: '장면 1' }];
         this.objectScene = Int32Array.from(this.objects.map((o) => o.sceneIndex || 0));
         this.sceneIndex = 0;
+        this.scenePresentationReadyTick = 0;
         /**
          * 그리는 순서 — **맨 앞이 먼저** 오는 오브젝트 번호 목록.
          *
@@ -684,7 +694,8 @@ export class EniwanVM {
         this.callStack = new Int32Array(cap * this.maxCallDepth * 3);
         this.rowScript = new Int32Array(cap);     // 이 줄이 도는 스크립트 번호
         this.rowEntity = new Int32Array(cap);     // 이 줄이 붙은 엔티티 번호
-        this.rowSleep = new Float64Array(cap);    // 남은 대기 틱(0이면 안 잠)
+        this.rowSleep = new Float64Array(cap);    // Simulation deadline in ms, or remaining ticks for audio.
+        this.rowAudioWait = new Uint8Array(cap);  // audio wall duration does not shrink with simulation speed
         this.rowWakeTick = new Int32Array(cap).fill(-1); // 이 틱부터 돈다(-1=지금부터)
         // `x y 위치로 N초 동안 이동하기`는 여러 틱에 걸친 블록이다. 목표와 남은
         // 프레임 수를 **줄마다** 들고 있어야 한다 — 엔진도 그 상태를 블록
@@ -717,6 +728,7 @@ export class EniwanVM {
             pc: this.pc, base: this.base, alive: this.alive, depth: this.depth,
             callStack: this.callStack, rowScript: this.rowScript,
             rowEntity: this.rowEntity, rowSleep: this.rowSleep,
+            rowAudioWait: this.rowAudioWait,
             rowWakeTick: this.rowWakeTick,
             rowGlideX: this.rowGlideX, rowGlideY: this.rowGlideY,
             rowGlideFrames: this.rowGlideFrames,
@@ -748,6 +760,7 @@ export class EniwanVM {
         this.rowScript.set(old.rowScript);
         this.rowEntity.set(old.rowEntity);
         this.rowSleep.set(old.rowSleep);
+        this.rowAudioWait.set(old.rowAudioWait);
         this.rowWakeTick.set(old.rowWakeTick);
         this.rowGlideX.set(old.rowGlideX);
         this.rowGlideY.set(old.rowGlideY);
@@ -810,7 +823,7 @@ export class EniwanVM {
         for (let i = 0; i < this.pens.length; i += 1) {
             const pen = this.pens[i];
             pen.down = false; pen.x = 0; pen.y = 0; pen.thickness = 1;
-            pen.color = '#ffffff'; pen.opacity = 0;
+            pen.color = DEFAULT_STROKE_COLOR; pen.opacity = 0;
             pen.fillColor = '#ffffff'; pen.fillOpacity = 0;
             pen.filling = false; pen.path.length = 0;
         }
@@ -857,6 +870,7 @@ export class EniwanVM {
     }
 
     reset() {
+        this.extensionRequests.clear();
         this.penScanBatchPending = false;
         const program = this.program;
         // Fresh typed arrays already read as zero. Touching every reserved
@@ -917,6 +931,7 @@ export class EniwanVM {
         this.numericVariableAddStates.fill(undefined);
         this.listVersions.fill(0);
         this.numericListCache = new Map();
+        this.singleCharSearchCache = new Map();
         this.numericListHotSlots = [];
         this.numericListCacheUsed = 0;
         this.numericListMetrics = { builds: 0, hits: 0, scopeHits: 0, fallbacks: 0, evictions: 0, pauses: 0 };
@@ -925,12 +940,15 @@ export class EniwanVM {
         for (const cache of this.functionMemoCaches) cache?.clear();
         this.callMemoFrames.length = 0;
         program.lists.forEach((l, i) => { this.listVisible[i] = l.visible === true ? 1 : 0; });
-        this.tables = (program.tables || []).map((table) => ({
+        this.tables = (program.tables || []).map((original, index) => {
+            const table = this.savedTables.get(index) || original;
+            return {
             id: table.id,
             name: table.name,
             fields: (table.fields || []).slice(),
             rows: (table.rows || []).map((row) => row.slice()),
-        }));
+            };
+        });
         this.tableVisible.fill(0);
         this.tableVisibleTicks.fill(0);
         this.clickedObject = -1;
@@ -954,6 +972,7 @@ export class EniwanVM {
         this.numericIslandInvalidGlobals?.clear();
         if (this.numericIslandStats) this.numericIslandStats = { calls: 0, fallbacks: 0, slow: 0, maxMs: 0 };
         this.rowSleep.fill(0);
+        this.rowAudioWait.fill(0);
         this.rowWakeTick.fill(-1);
         this.rowGlideFrames.fill(-1);
         this.rowTurnFrames.fill(-1);
@@ -972,6 +991,7 @@ export class EniwanVM {
         this.volume = 100;
         this.soundSpeed = 1;
         this.sceneIndex = 0;
+        this.scenePresentationReadyTick = 0;
         for (let i = 0; i < this.zorder.length; i += 1) this.zorder[i] = i;
         this.entityZorder = this.objects.map((_, i) => i);
         this._entityOrderDirty = true;
@@ -1013,6 +1033,7 @@ export class EniwanVM {
         }));
         this.accumulatorMs = 0;
         this.lastNowMs = -1;
+        this.waitClockMs = 0;
         this.stats.ticks = 0;
         this.stats.steps = 0;
         this.stats.calls = 0;
@@ -1028,12 +1049,16 @@ export class EniwanVM {
         // File attachments belong to this run, never a previous stopped project.
         this.hostStr[HOST_GIVEN_FILE] = '';
         this.hostStr[HOST_GIVEN_FILE_NAME] = '';
+        this.hostStr[HOST_GIVEN_FILE_TYPE] = '';
         this.hostStr[HOST_ASK_STATUS] = '';
         // 누적 입력은 지난 실행분을 다음 실행에 흘려 보내지 않는다.
         this.host[HOST_MOUSE_DX] = 0;
         this.host[HOST_MOUSE_DY] = 0;
         this.host[HOST_WHEEL] = 0;
         this.host[HOST_SCROLL_X] = 0;
+        this.host.fill(0, HOST_TESS_DELTA_X, HOST_TESS_SCROLL_Y + 1);
+        this._tessDeltaX = this._tessDeltaY = this._tessWheelX = this._tessWheelY = 0;
+        this._tessWheelPending = false;
         this.hostReadCounts.fill(0);
         this.hostWrites.clear();
         // **블록 하나 돌기 전에** 1이어야 한다. 작품은 보통 첫 줄에서 "여기가
@@ -1091,6 +1116,7 @@ export class EniwanVM {
         this.hostStr[HOST_ANSWER] = String(text ?? '');
         this.hostStr[HOST_GIVEN_FILE] = String(attachment.file ?? '');
         this.hostStr[HOST_GIVEN_FILE_NAME] = String(attachment.fileName ?? '');
+        this.hostStr[HOST_GIVEN_FILE_TYPE] = attachment.fileType === 'text' || attachment.fileType === 'json' ? attachment.fileType : '';
         this.hostStr[HOST_ASK_STATUS] = attachment.status === 'cancelled' ? 'cancelled' : 'submitted';
         while (this.questions.length && !this.rowAwaitAnswer[this.questions[0].row]) {
             this.questions.shift();
@@ -1128,6 +1154,10 @@ export class EniwanVM {
      * 않고 끝냈는데, 그러면 장면을 다시 시작하는 작품이 코드가 전부 멈춘 채 화면만
      * 남는다(돌던 줄은 이미 다 죽여 놓았으니까).
      */
+    sceneReadyForPresentation() {
+        return this.stats.ticks >= this.scenePresentationReadyTick;
+    }
+
     startScene(index) {
         const next = Math.max(0, Math.min(this.scenes.length - 1, Math.floor(index)));
         const prev = this.sceneIndex;
@@ -1139,6 +1169,7 @@ export class EniwanVM {
             if (!this._onCurrentScene(e >= 0 ? this.entObject[e] : -1)) continue;
             this.alive[i] = 0;
             this.rowSleep[i] = 0;
+            this.extensionRequests.delete(i);
             this.rowGlideFrames[i] = -1;
             this.rowAwaitAnswer[i] = 0;
         }
@@ -1155,7 +1186,10 @@ export class EniwanVM {
         this._drawOrderDirty = true;
         // 새 장면의 `장면이 시작되었을 때`를 깨운다. 같은 장면이어도 깨운다(위 주석).
         // `시작하기 버튼`은 다시 돌지 않는다 — 엔진도 그 이벤트는 실행 시작에만 띄운다.
-        return this.wake('when_scene_start');
+        const woken = this.wake('when_scene_start');
+        this.scenePresentationReadyTick = woken
+            ? this.stats.ticks + (this._inTick ? 2 : 1) : this.stats.ticks;
+        return woken;
     }
 
     /**
@@ -1282,7 +1316,7 @@ export class EniwanVM {
             };
             this.texts[i] = this.entTexts[i];
             this.textStyles[i] = { ...this.entTextStyles[i] };
-            Object.assign(this.pens[i], {down: false, thickness: 1, color: '#ffffff',
+            Object.assign(this.pens[i], {down: false, thickness: 1, color: DEFAULT_STROKE_COLOR,
                 opacity: 0, fillColor: '#ffffff', fillOpacity: 0, filling: false});
             this.pens[i].path.length = 0;
             this.pens[i].x = this.entX[i];
@@ -1318,6 +1352,7 @@ export class EniwanVM {
                         this.base[s] = s * this.regCapacity;
                         this.depth[s] = 0;
                         this.rowSleep[s] = 0;
+                        this.extensionRequests.delete(s);
                         this.rowGlideFrames[s] = -1;
                         this.rowTurnFrames[s] = -1;
                         this.rowAwaitAnswer[s] = 0;
@@ -1340,6 +1375,7 @@ export class EniwanVM {
                     this.base[s] = s * this.regCapacity;
                     this.depth[s] = 0;
                     this.rowSleep[s] = 0;
+                    this.extensionRequests.delete(s);
                     this.rowGlideFrames[s] = -1;
                     this.rowTurnFrames[s] = -1;
                     this.rowAwaitAnswer[s] = 0;
@@ -1365,6 +1401,7 @@ export class EniwanVM {
                         this.base[s] = s * this.regCapacity;
                         this.depth[s] = 0;
                         this.rowSleep[s] = 0;
+                        this.extensionRequests.delete(s);
                         this.rowGlideFrames[s] = -1;
                         this.rowTurnFrames[s] = -1;
                         this.rowAwaitAnswer[s] = 0;
@@ -1414,6 +1451,43 @@ export class EniwanVM {
         if (dy) this.host[HOST_MOUSE_DY] += dy;
         if (wheel) this.host[HOST_WHEEL] += wheel;
         if (wheelX) this.host[HOST_SCROLL_X] += wheelX;
+    }
+
+    queueTessMotion(dx, dy) {
+        this._tessDeltaX += dx;
+        this._tessDeltaY += dy;
+    }
+
+    clearTessMotion() {
+        this._tessDeltaX = this._tessDeltaY = 0;
+        this.host[HOST_TESS_DELTA_X] = this.host[HOST_TESS_DELTA_Y] = 0;
+    }
+
+    clearTessInput() {
+        this.clearTessMotion();
+        this.host[HOST_TESS_SCROLL_X] = this.host[HOST_TESS_SCROLL_Y] = 0;
+        this._tessWheelX = this._tessWheelY = 0;
+        this._tessWheelPending = false;
+    }
+
+    queueTessScroll(dx, dy) {
+        this._tessWheelX += dx;
+        this._tessWheelY += dy;
+        this._tessWheelPending = true;
+    }
+
+    _publishTessInput() {
+        if (!this.tessCompatibility) return;
+        this.host[HOST_TESS_DELTA_X] = this._tessDeltaX;
+        this.host[HOST_TESS_DELTA_Y] = this._tessDeltaY;
+        this._tessDeltaX = this._tessDeltaY = 0;
+        if (!this._tessWheelPending) return;
+        this.host[HOST_TESS_SCROLL_X] = this._tessWheelX;
+        this.host[HOST_TESS_SCROLL_Y] = this._tessWheelY;
+        this._tessWheelX = this._tessWheelY = 0;
+        this._tessWheelPending = false;
+        const message = this.program.tessScrollMessage ?? -1;
+        if (message >= 0) this.wake('when_message_cast', -1, message);
     }
 
     /** 키 눌림 상태. `code`는 엔트리가 쓰는 keyCode 숫자다. */
@@ -1531,8 +1605,11 @@ export class EniwanVM {
         if (at < 0 || at >= list.length) return 0;
         const value = list[at];
         if (typeof value === 'number') return value;
-        return typeof value === 'string' && /^-?\d+\.?\d*(?:[eE][+-]?\d+)?$/.test(value)
-            ? +value : (value ?? '');
+        if (typeof value === 'string' && isEntryNumber(value)) {
+            const numeric = Number(value);
+            if (Number.isFinite(numeric) && String(numeric) === value) return numeric;
+        }
+        return value ?? '';
     }
 
     _nativeFloorMod(n, d) {
@@ -2415,6 +2492,35 @@ export class EniwanVM {
 
     _nativeIndexOf(value, needle) {
         const source = String(value ?? ''), search = String(needle ?? '');
+        if (search.length === 1 && source.length >= 256 && source.length <= 8192) {
+            const cache = this.singleCharSearchCache;
+            let first = cache.get(source);
+            if (first === undefined) {
+                // Index the string only when it actually recurs. Keep both
+                // retained input size and the number of indexes bounded.
+                if (cache.size >= 32) cache.delete(cache.keys().next().value);
+                cache.set(source, null);
+                return source.indexOf(search) + 1;
+            }
+            if (first === null) {
+                // Cached text tops out at 8192 code units, so offsets fit in 16 bits.
+                const latin = new Uint16Array(256);
+                let other;
+                for (let i = 0; i < source.length; i += 1) {
+                    const code = source.charCodeAt(i);
+                    if (code < latin.length) {
+                        if (latin[code] === 0) latin[code] = i + 1;
+                    } else {
+                        other ??= new Map();
+                        if (!other.has(code)) other.set(code, i + 1);
+                    }
+                }
+                first = { latin, other };
+                cache.set(source, first);
+            }
+            const code = search.charCodeAt(0);
+            return code < first.latin.length ? first.latin[code] : (first.other?.get(code) ?? 0);
+        }
         if (this.dutCompatibility || this.dutProfile?.enableKmpFastPath) {
             return fastKmp(source, search, true);
         }
@@ -2575,7 +2681,7 @@ export class EniwanVM {
         else if (typeof value === 'string') {
             if (isEntryNumber(value)) {
                 const n = Number(value);
-                if (Number.isFinite(n)) {
+                if (Number.isFinite(n) && String(n) === value) {
                     this._setNum(slot, n);
                     return;
                 }
@@ -2633,18 +2739,46 @@ export class EniwanVM {
 
     /** 테이블 열 표기: 1, "1", A, B, AA 및 속성명을 모두 1-base 번호로 바꾼다. */
     _tableColumn(value, table = null) {
+        if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
         const number = Number(value);
         if (value !== '' && Number.isFinite(number)) return Math.trunc(number);
         const str = String(value ?? '').trim();
         if (table && Array.isArray(table.fields)) {
-            const fieldIdx = table.fields.indexOf(str);
-            if (fieldIdx !== -1) return fieldIdx + 1;
+            let lookup = this.tableColumnCache.get(table);
+            if (!lookup) {
+                lookup = new Map();
+                for (let i = 0; i < table.fields.length; i++) {
+                    const name = table.fields[i];
+                    if (typeof name === 'string' && !lookup.has(name)) lookup.set(name, i + 1);
+                }
+                this.tableColumnCache.set(table, lookup);
+            }
+            const field = lookup.get(str);
+            if (field !== undefined) return field;
+        }
+        if (str.length === 1 && str.charCodeAt(0) <= 127) {
+            const letter = str.charCodeAt(0) | 32;
+            return letter >= 97 && letter <= 122 ? letter - 96 : 0;
         }
         const text = str.toUpperCase();
         if (!/^[A-Z]+$/.test(text)) return 0;
         let column = 0;
         for (let i = 0; i < text.length; i += 1) column = column * 26 + text.charCodeAt(i) - 64;
         return column;
+    }
+
+    _newTableColumnName(table) {
+        const label = this.program.tableColumnLabel || '새로운 열';
+        const base = label.replace(/\d+$/, '');
+        let next = 0;
+        for (const field of table.fields) {
+            const text = String(field);
+            if (!text.startsWith(base)) continue;
+            const suffix = text.slice(base.length);
+            if (suffix === '') next = Math.max(next,1);
+            else if (/^\d+$/.test(suffix)) next = Math.max(next,Number(suffix)+1);
+        }
+        return next ? base+next : label;
     }
 
     _tableValue(table, rowValue, colValue) {
@@ -2660,9 +2794,30 @@ export class EniwanVM {
     }
 
     _tableCell(cell, table = null) {
-        const match = /^([A-Za-z]+)([1-9]\d*)$/.exec(String(cell ?? '').trim());
+        const text = String(cell ?? '').trim();
+        let cells;
+        if (table) {
+            cells = this.tableCellCache.get(table);
+            if (!cells) {
+                cells = new Map();
+                this.tableCellCache.set(table, cells);
+            }
+            const cached = cells.get(text);
+            if (cached !== undefined) return cached;
+        }
+        const match = /^([A-Za-z]+)([1-9]\d*)$/.exec(text);
         if (!match) return null;
-        return { row: Number(match[2]), col: this._tableColumn(match[1], table) };
+        const address = { row: Number(match[2]), col: this._tableColumn(match[1], table) };
+        if (cells) {
+            if (cells.size >= 1024) cells.clear();
+            cells.set(text, address);
+        }
+        return address;
+    }
+
+    _invalidateTableHeaders(table) {
+        this.tableColumnCache.delete(table);
+        this.tableCellCache.delete(table);
     }
 
     _tableCalc(table, colValue, operation) {
@@ -2721,8 +2876,30 @@ export class EniwanVM {
         const search = this._tableColumn(field, table) - 1;
         const result = this._tableColumn(returnField, table) - 1;
         if (search < 0 || result < 0 || search >= table.fields.length || result >= table.fields.length) return '';
-        for (const row of table.rows) if (row[search] == value) return row[result] ?? '';
-        return '';
+        // Keep the original loose comparison and first match. In particular,
+        // "01" and 1 cannot share a cache key when the cells contain strings.
+        if (table.rows.length < 16 || (typeof value !== 'string' && typeof value !== 'number')) {
+            const row = table.rows.find(row => row[search] == value);
+            return row?.[result] ?? '';
+        }
+        let columns = this.tableSearchCache.get(table);
+        if (!columns) {
+            columns = new Map();
+            this.tableSearchCache.set(table, columns);
+        }
+        let matches = columns.get(search);
+        if (!matches) {
+            if (columns.size >= 16) columns.clear();
+            matches = new Map();
+            columns.set(search, matches);
+        }
+        let index = matches.get(value);
+        if (index === undefined) {
+            index = table.rows.findIndex(row => row[search] == value);
+            if (matches.size >= 128) matches.clear();
+            matches.set(value, index);
+        }
+        return table.rows[index]?.[result] ?? '';
     }
 
     // ── 그리기 ─────────────────────────────────────────────────────────
@@ -2828,7 +3005,22 @@ export class EniwanVM {
         return this.spriteAlphaHitTest ? this.spriteAlphaHitTest(e, x, y) : true;
     }
 
-    _quadsOverlap(left, right) {
+    _quadsOverlap(left, right, minPixelOverlap = 0) {
+        if (minPixelOverlap) {
+            // Entry's bitmap collision needs at least one canvas pixel in
+            // each dimension before it can test the overlapping bitmap data.
+            for (let i = 0; i < 2; i += 1) {
+                const start = Math.max(
+                    Math.min(left[i], left[i + 2], left[i + 4], left[i + 6]),
+                    Math.min(right[i], right[i + 2], right[i + 4], right[i + 6]),
+                );
+                const end = Math.min(
+                    Math.max(left[i], left[i + 2], left[i + 4], left[i + 6]),
+                    Math.max(right[i], right[i + 2], right[i + 4], right[i + 6]),
+                );
+                if (end - start < minPixelOverlap) return false;
+            }
+        }
         for (const quad of [left, right]) {
             for (let edge = 0; edge < 4; edge += 1) {
                 const next = (edge + 1) % 4;
@@ -2884,12 +3076,14 @@ export class EniwanVM {
             return false;
         }
         const other = new Float64Array(8);
+        const minPixelOverlap = this.objects[this.entObject[e]]?.objectType === 'textBox'
+            || this.objects[targetObject]?.objectType === 'textBox' ? 0 : 1;
         for (let target = 0; target < this.entityCapacity; target += 1) {
             if (target === e || !this.entAlive[target] || !this.entVisible[target]) continue;
             if (this.entObject[target] !== targetObject) continue;
             if (!(this.entW[target] > 0) || !(this.entH[target] > 0)) continue;
             this._entityCorners(target, other);
-            if (this._quadsOverlap(own, other)) return true;
+            if (this._quadsOverlap(own, other, minPixelOverlap)) return true;
         }
         return false;
     }
@@ -3092,6 +3286,7 @@ export class EniwanVM {
             if (this.rowEntity[i] === e) {
                 this.alive[i] = 0;
                 this.rowSleep[i] = 0;
+                this.extensionRequests.delete(i);
                 this.nativeContinuations[i] = null;
             }
         }
@@ -3129,6 +3324,7 @@ export class EniwanVM {
         this.rowEntity[row] = entity;
         this._threadOrderDirty = true;
         this.rowSleep[row] = 0;
+        this.extensionRequests.delete(row);
         this.rowGlideFrames[row] = -1;
         this.rowTurnFrames[row] = -1;
         this.rowAwaitAnswer[row] = 0;
@@ -3166,6 +3362,16 @@ export class EniwanVM {
     }
 
     // ── 실행 ───────────────────────────────────────────────────────────
+    _isRowSleeping(row) {
+        if (this.rowAudioWait[row]) {
+            this.rowSleep[row] -= 1 / Math.max(1, this.tickMultiplier);
+            return true;
+        }
+        if (this.waitClockMs + 1e-7 < this.rowSleep[row]) return true;
+        this.rowSleep[row] = 0;
+        return false;
+    }
+
     /**
      * 논리 틱 하나를 명령 예산만큼 진행한다. 예산에 닿으면 같은 틱의 같은
      * 스레드에서 다음 화면 프레임에 이어 간다. 이미 YIELD까지 간 다른 줄은
@@ -3180,6 +3386,7 @@ export class EniwanVM {
             this.rowTickDone.fill(0);
             if (this.listGrowthThisTick) this.listGrowthThisTick.fill(0);
             this.restartRequested = false;
+            if (!this._clockFromAdvance) this.waitClockMs += 1000 / this.logicHz;
             if (this.timerRunning && !this._clockFromAdvance) {
                 this.timerTicks += 1;
                 this.host[HOST_TIMER] = this.timerTicks / this.logicHz;
@@ -3201,8 +3408,7 @@ export class EniwanVM {
                 this.rowTickDone[i] = 1;
                 continue;
             }
-            if (this.rowSleep[i] > 0) {
-                this.rowSleep[i] -= 1;
+            if (this.rowSleep[i] > 0 && this._isRowSleeping(i)) {
                 this.rowTickDone[i] = 1;
                 continue;
             }
@@ -3228,6 +3434,7 @@ export class EniwanVM {
         this.tickInProgress = false;
         this._releaseLatchedKeys();
         this.stats.ticks += 1;
+        this._publishTessInput();
         this.stats.steps += this.tickSteps;
         this.stats.lastTickSteps = this.tickSteps;
         this.stats.lastTickMs = (typeof performance !== 'undefined' ? performance.now() : Date.now())
@@ -3249,6 +3456,7 @@ export class EniwanVM {
         if (this.listGrowthThisTick) this.listGrowthThisTick.fill(0);
         // 초시계는 `시작하기`를 만난 뒤부터 **틱으로** 흐른다. 벽시계를 쓰면
         // 프레임이 밀릴 때 작품 속 시간이 로직 틱과 어긋난다.
+        if (!this._clockFromAdvance) this.waitClockMs += 1000 / this.logicHz;
         if (this.timerRunning && !this._clockFromAdvance) {
             this.timerTicks += 1;
             this.host[HOST_TIMER] = this.timerTicks / this.logicHz;
@@ -3260,7 +3468,7 @@ export class EniwanVM {
             // 대답을 기다리는 줄만 멈춘다 — 엔진도 입력창이 떠 있어도 다른
             // 오브젝트의 코드는 계속 돈다.
             if (this.rowAwaitAnswer[i]) continue;
-            if (this.rowSleep[i] > 0) { this.rowSleep[i] -= 1; continue; }
+            if (this.rowSleep[i] > 0 && this._isRowSleeping(i)) continue;
             steps += this._runThread(i);
             if (this.restartRequested) break;
         }
@@ -3271,6 +3479,7 @@ export class EniwanVM {
         }
         this._releaseLatchedKeys();
         this.stats.ticks += 1;
+        this._publishTessInput();
         this.stats.steps += steps;
         this.stats.lastTickSteps = steps;
         this.stats.lastTickMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
@@ -3278,6 +3487,8 @@ export class EniwanVM {
     }
 
     _runThread(ti) {
+        const pendingRequest = this.extensionRequests.get(ti);
+        if (pendingRequest && !pendingRequest.ready) return 0;
         this.regUsedRows.add(ti);
         this.penScanBatchPending = false;
         let scanUnitStarted = this.penScanBatchEnabled ? performance.now() : 0;
@@ -3318,6 +3529,52 @@ export class EniwanVM {
             pc += 1;
 
             switch (op) {
+                case OP_CLUSTER: {
+                    const model = this.program.clusterModel;
+                    const centers = model?.centers;
+                    if (c === 0) {
+                        this._setNum(base + a, Number(model?.count) || 0);
+                    } else if (c < 0) {
+                        const center = centers?.[this._num(base + b) - 1]?.[this._regValue(base + b + 1)];
+                        this._setNum(base + a, Number(center) || NaN);
+                    } else if (!centers?.length) {
+                        this._setNum(base + a, 0);
+                    } else {
+                        let winner = 0;
+                        let best = Infinity;
+                        const count = Math.min(Number(model.count) || centers.length, centers.length);
+                        for (let i = 0; i < count; i++) {
+                            let distance = 0;
+                            for (let j = 0; j < c && distance < best; j++) {
+                                const delta = (this._num(base + b + j) || 0) - (centers[i]?.[j] || 0);
+                                distance += delta * delta;
+                            }
+                            if (distance < best) { winner = i; best = distance; }
+                        }
+                        this._setNum(base + a, winner + 1);
+                    }
+                    break;
+                }
+                case OP_EXTENSION_READ: {
+                    const operation = strings[b];
+                    const fallback = operation === 'get_disaster_alert' ? '' : 0;
+                    const previous = this.extensionRequests.get(ti);
+                    if (previous?.pc === pc - 1) {
+                        this.extensionRequests.delete(ti);
+                        this._loadListValue(base + a, previous.value ?? fallback);
+                        break;
+                    }
+                    const args = [this._regValue(base + c), this._regValue(base + c + 1), this._regValue(base + c + 2)];
+                    const request = { pc: pc - 1, ready: false, value: fallback };
+                    this.extensionRequests.set(ti, request);
+                    Promise.resolve().then(() => {
+                        if (this.extensionRequests.get(ti) !== request) return fallback;
+                        return this.sink.extensionRead?.(operation, args);
+                    }).then(value => { request.value = value; }, () => {}).then(() => { request.ready = true; });
+                    this.pc[ti] = pc - 1;
+                    this.base[ti] = base;
+                    return steps;
+                }
                 case OP_CONST: {
                     const dst = base + a;
                     this.regNum[dst] = consts[b]; this.regTag[dst] = TAG_NUM;
@@ -3701,6 +3958,13 @@ export class EniwanVM {
                 }
                 break;
 
+                case OP_TABLESAVE: {
+                    const table = this.tables[a];
+                    if (table) this.savedTables.set(a, {
+                        id:table.id,name:table.name,fields:table.fields.slice(),rows:table.rows.map(row=>row.slice()),
+                    });
+                    break;
+                }
                 case OP_TABLECOUNT: {
                     const table = this.tables[b];
                     // Entry의 ROW 개수는 머리글 행을 포함한다.
@@ -3718,21 +3982,26 @@ export class EniwanVM {
                     if (!table) break;
                     const rowNumber = Math.trunc(this._num(base + b));
                     const col = this._tableColumn(this._regValue(base + b + 1), table) - 1;
+                    const value = this._regValue(base + b + 2);
                     if (rowNumber === 1 && col >= 0 && col < table.fields.length) {
-                        table.fields[col] = this._regValue(base + b + 2);
+                        if (table.fields[col] !== value) this._invalidateTableHeaders(table);
+                        table.fields[col] = value;
                         break;
                     }
                     const row = rowNumber - 2;
                     if (row >= 0 && row < table.rows.length && col >= 0 && col < table.fields.length) {
-                        table.rows[row][col] = this._regValue(base + b + 2);
+                        if (table.rows[row][col] !== value) this.tableSearchCache.get(table)?.delete(col);
+                        table.rows[row][col] = value;
                     }
                     break;
                 }
                 case OP_TABLEAPPEND: {
                     const table = this.tables[a];
                     if (!table) break;
+                    this.tableSearchCache.delete(table);
                     if (b) {
-                        table.fields.push('');
+                        this._invalidateTableHeaders(table);
+                        table.fields.push(this._newTableColumnName(table));
                         for (const row of table.rows) row.push(0);
                     } else table.rows.push(new Array(table.fields.length).fill(0));
                     break;
@@ -3741,8 +4010,22 @@ export class EniwanVM {
                 case OP_TABLEDELETE: {
                     const table = this.tables[a];
                     if (!table) break;
-                    const index = Math.max(0, Math.trunc(this._num(base + b)) - (c ? 1 : 2));
+                    this.tableSearchCache.delete(table);
+                    this._invalidateTableHeaders(table);
+                    const rowOrCol = Math.trunc(this._num(base + b));
+                    const index = Math.max(0, rowOrCol - (c ? 1 : 2));
                     const remove = op === OP_TABLEDELETE;
+                    // Row 1 is the header. Entry promotes/demotes header data
+                    // when deleting/inserting it; clamping to data row 2 loses it.
+                    if (!c && rowOrCol === 1) {
+                        if (remove) {
+                            if (table.rows.length) table.fields = table.rows.shift().slice();
+                        } else {
+                            table.rows.unshift(table.fields.slice());
+                            table.fields = new Array(table.fields.length).fill(0);
+                        }
+                        break;
+                    }
                     if (c) {
                         if (remove) {
                             if (index < table.fields.length) {
@@ -3751,7 +4034,7 @@ export class EniwanVM {
                             }
                         } else {
                             const at = Math.min(index, table.fields.length);
-                            table.fields.splice(at, 0, '');
+                            table.fields.splice(at, 0, this._newTableColumnName(table));
                             for (const row of table.rows) row.splice(at, 0, 0);
                         }
                     } else if (remove) {
@@ -3779,10 +4062,12 @@ export class EniwanVM {
                     const col = cell.col - 1;
                     const value = this._regValue(base + b + 1);
                     if (cell.row === 1 && col >= 0 && col < table.fields.length) {
+                        if (table.fields[col] !== value) this._invalidateTableHeaders(table);
                         table.fields[col] = value;
                     } else {
                         const row = cell.row - 2;
                         if (row >= 0 && row < table.rows.length && col >= 0 && col < table.fields.length) {
+                            if (table.rows[row][col] !== value) this.tableSearchCache.get(table)?.delete(col);
                             table.rows[row][col] = value;
                         }
                     }
@@ -4164,11 +4449,11 @@ export class EniwanVM {
 
                 // ── 기다리기 ──────────────────────────────────────────
                 case OP_SLEEP: {
-                    // 초를 **틱 수**로 바꿔서 센다. 벽시계를 쓰면 프레임이 밀릴
-                    // 때 작품 속 시간이 로직 틱과 어긋난다(60틱=1초가 깨진다).
+                    // Positive waits use elapsed simulation time. Zero still yields a tick.
                     const sec = this._num(base + a);
-                    this.rowSleep[ti] = !this.axolotlMode && sec > 0
-                        ? Math.round(sec * this.logicHz) : 0;
+                    this.rowAudioWait[ti] = 0;
+                    this.rowSleep[ti] = sec > 0
+                        ? this.waitClockMs + sec * 1000 : 0;
                     this.pc[ti] = pc;
                     this.base[ti] = base;
                     return steps;
@@ -4191,10 +4476,13 @@ export class EniwanVM {
                     // VM은 "무엇을 언제부터 얼마나"만 말한다.
                     if (sound) this.sink.sound(0, sound.src, this.volume, sound.name, from, dur,
                         this.entObject[ent], this.soundSpeed);
-                    if ((c & SND_WAIT) && !this.axolotlMode) {
+                    if (c & SND_WAIT) {
                         // 소리를 못 찾으면 기다리지 않는다 — 없는 소리에 영원히
                         // 걸려 있으면 "작품이 멈췄다"는 원인 모를 신고가 된다.
-                        this.rowSleep[ti] = dur > 0 ? Math.round(dur * this.logicHz) : 0;
+                        const fullSound = !(c & (SND_SECOND | SND_FROMTO));
+                        const seconds = fullSound ? dur / Math.max(.5,this.soundSpeed) : dur;
+                        this.rowAudioWait[ti] = 1;
+                        this.rowSleep[ti] = seconds > 0 ? Math.round(seconds * this.logicHz) : 0;
                         this.pc[ti] = pc;
                         this.base[ti] = base;
                         return steps;
@@ -4379,11 +4667,7 @@ export class EniwanVM {
                     // 엔트리는 **1부터** 세고, 없으면 0이다.
                     const hay = this._str(base + b);
                     const needle = this._str(base + c);
-                    if (this.dutCompatibility || this.dutProfile?.enableKmpFastPath) {
-                        this._setNum(base + a, fastKmp(hay, needle, true));
-                    } else {
-                        this._setNum(base + a, hay.indexOf(needle) + 1);
-                    }
+                    this._setNum(base + a, this._nativeIndexOf(hay, needle));
                     break;
                 }
                 case OP_SUBSTR: {
@@ -4553,6 +4837,7 @@ export class EniwanVM {
                     // finite-loop yields are passable; repeat_inf, waits and
                     // explicit frame carriers keep their scheduling boundary.
                     if (a === YIELD_DUT_FINITE_LOOP && !this.preserveLoopYield && (this.dutCompatibility || this.axolotlMode)) break;
+                    if (a === YIELD_TABLE_ASYNC && this.axolotlMode && !this.preserveLoopYield) break;
                     this.pc[ti] = pc;
                     this.base[ti] = base;
                     return steps;
@@ -4589,7 +4874,8 @@ export class EniwanVM {
         // A delayed rAF timestamp can precede a background task's performance.now().
         // Never rewind the stopwatch or charge that interval a second time.
         const batchNumericSamples = runAhead === true && !this.preserveLoopYield;
-        runAhead = runAhead && (!this.program.usesTimeBasedScheduling || (this.axolotlMode && this.program.onlySleepScheduling === true));
+        runAhead = runAhead && !this.program.usesTimeBasedScheduling
+            && !(this.preserveLoopYield && this.program.usesImplicitAsyncScheduling);
         if (delta > 0) this.lastNowMs = nowMs;
         else {
             // Resume funded work without inventing time for animations or waits.
@@ -4602,8 +4888,11 @@ export class EniwanVM {
         // 애니메이션 앞부분이 스킵되는 현상을 막기 위해 초기 delta를 1틱으로 제한한다.
         if (stopAfterComplete && !runAhead && this.stats.ticks < 2 && delta > step) delta = step;
         if (delta > 250) delta = 250;        // 탭이 백그라운드였던 경우
-        const multiplier = Math.max(1, Number(this.tickMultiplier) || 1);
+        const multiplier = Math.max(1 / 16, Math.min(16, Number(this.tickMultiplier) || 1));
+        // Unfunded run-ahead would cancel a requested slow-motion clock.
+        if (multiplier < 1) runAhead = false;
         this.accumulatorMs += delta * multiplier;
+        this.waitClockMs += elapsedMs * multiplier;
         // Elapsed time must advance even while one time-reading tick is suspended.
         if (this.timerRunning) {
             this.timerTicks += elapsedMs * multiplier * this.logicHz / 1000;
@@ -4613,7 +4902,7 @@ export class EniwanVM {
         const requestedMax = Number(maxTicksOverride);
         const maxTicks = Number.isFinite(requestedMax) && requestedMax > 0
             ? Math.max(1, Math.floor(requestedMax * (multiplier > 1 ? multiplier : 1)))
-            : 8 * multiplier;
+            : Math.max(1, 8 * multiplier);
         let ran = 0;
         let chunks = 0;
         // Running more complete logical ticks also advances the stopwatch,

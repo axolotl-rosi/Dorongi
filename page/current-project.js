@@ -85,6 +85,7 @@ export function snapshotEntryProject(projectId, root = globalThis) {
         functions: call(Entry.variableContainer, 'getFunctionJSON', []),
         tables: call(root.DataTable ?? Entry.DataTable, 'getTableJSON', []),
         speed: Number.isFinite(Entry.FPS) ? Entry.FPS : 60,
+        tableColumnLabel: root.Lang?.DataAnalytics?.new_attribute || '새로운 열',
         interface: call(Entry, 'captureInterfaceState', undefined),
         expansionBlocks: Entry.expansionBlocks ?? [],
         aiUtilizeBlocks: Entry.aiUtilizeBlocks ?? [],

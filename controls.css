@@ -1,0 +1,60 @@
+/* Shared by the native iframe and Dorongi's cover/dock. No host-page reset. */
+.ev-engine-control, .canvasButton .ev-engine-control {
+    --ev-control-accent: #61ded0;
+    --ev-control-bg: #142737;
+    --ev-control-text: #e5eef5;
+    --ev-control-border: #3b5367;
+    --ev-control-hover: #1c3849;
+    --ev-control-hover-border: #5d918f;
+    --ev-control-active: #10212f;
+    --ev-control-track: #586b7d;
+    appearance: none;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 30px;
+    padding: 5px 10px;
+    border: 1px solid var(--ev-control-border);
+    border-radius: 8px;
+    background: var(--ev-control-bg);
+    color: var(--ev-control-text);
+    font: 600 12px/18px -apple-system, BlinkMacSystemFont, 'Malgun Gothic', sans-serif;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    isolation: isolate;
+    position: relative;
+    transition: background-color 280ms cubic-bezier(.25,.8,.25,1), border-color 280ms ease, color 280ms ease, box-shadow 280ms ease, transform 180ms cubic-bezier(.22,1,.36,1);
+}
+.ev-engine-control::before { content:''; position:absolute; inset:0; border-radius:inherit; pointer-events:none; z-index:-1; background:var(--ev-control-accent); opacity:0; transition:opacity 280ms cubic-bezier(.25,.8,.25,1); }
+.ev-engine-control[aria-checked='true']::before { opacity:.09; }
+.ev-engine-control.ev-control-light {
+    --ev-control-accent: #168f83;
+    --ev-control-bg: #fff;
+    --ev-control-text: #344052;
+    --ev-control-border: #cfd7e2;
+    --ev-control-hover: #f4faf8;
+    --ev-control-hover-border: #71b9b0;
+    --ev-control-active: #e5f5f1;
+    --ev-control-track: #a5adb7;
+}
+.ev-engine-control:hover:not(:disabled) { background: var(--ev-control-hover); border-color: var(--ev-control-hover-border); }
+.ev-engine-control:active:not(:disabled) { background: var(--ev-control-active); transform:scale(.97); }
+.ev-engine-control:focus-visible { outline: 2px solid var(--ev-control-accent); outline-offset: 3px; }
+.ev-engine-control:disabled { opacity: .55; cursor: wait; }
+.ev-engine-control[aria-checked='true'] { border-color: #499f99; }
+/* Keep switches outside the player white. The track indicates their state. */
+:is(.ev-native-row,.ev-workspace-row) .ev-engine-control.ev-control-light {
+    --ev-control-hover: #fff;
+    --ev-control-active: #fff;
+}
+:is(.ev-native-row,.ev-workspace-row) .ev-engine-control[aria-checked='true']::before { opacity:0; }
+:is(.ev-native-row,.ev-workspace-row) .ev-engine-control[aria-checked='true']:not(:hover) { border-color:var(--ev-control-border); }
+.ev-engine-control > svg { flex: 0 0 14px; width: 14px; height: 14px; }
+.ev-control-track { position: relative; flex: 0 0 28px; width: 28px; height: 16px; border-radius: 8px; background: var(--ev-control-track); transition: background-color 280ms cubic-bezier(.25,.8,.25,1); }
+.ev-control-track::after { content: ''; position: absolute; left: 2px; top: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: transform 200ms cubic-bezier(.22,1,.36,1); }
+.ev-engine-control[aria-checked='true'] .ev-control-track { background: #269e94; }
+.ev-engine-control[aria-checked='true'] .ev-control-track::after { transform: translateX(12px); }
+@media (prefers-reduced-motion: reduce) { .ev-engine-control, .ev-engine-control::before, .ev-control-track, .ev-control-track::after { transition: none; } }

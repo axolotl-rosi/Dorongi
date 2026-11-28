@@ -12,7 +12,7 @@
     <header class="head">
       <img class="brand-icon" src="../Dorongi.png" alt="">
       <span class="dot" id="dot" aria-hidden="true"></span>
-      <h1 class="name">Dorongi <small>v5.10.4</small></h1>
+      <h1 class="name">Dorongi <small id="packageVersion">버전 확인 중</small></h1>
       <button id="enabled" class="pill" type="button" role="switch" aria-checked="true">
         <span class="pill-knob" aria-hidden="true"></span>
         <span class="pill-text" id="pillText">켜짐</span>
@@ -24,29 +24,13 @@
       <p>Dorongi 설정은 작품 화면 오른쪽 아래의 설정 버튼에서 변경할 수 있습니다.</p>
     </section>
 
-    <section class="live" id="live">
-      <div class="live-empty" id="liveEmpty">현재 실행 중인 Dorongi 작품이 없습니다</div>
-      <dl class="live-grid" id="liveGrid" hidden>
-        <div class="cell cell--wide">
-          <dt>작품</dt>
-          <dd id="mName">—</dd>
-        </div>
-        <div class="cell">
-          <dt>FPS</dt>
-          <dd id="mFps">—</dd>
-        </div>
-        <div class="cell"><dt>프레임</dt><dd id="mFrame">—</dd></div>
-        <div class="cell"><dt>로직</dt><dd id="mLogic">—</dd></div>
-        <div class="cell"><dt>렌더</dt><dd id="mRender">—</dd></div>
-        <div class="cell">
-          <dt>티어</dt>
-          <dd id="mTier">—</dd>
-        </div>
-        <div class="cell">
-          <dt>명령어</dt>
-          <dd id="mSteps">—</dd>
-        </div>
-      </dl>
+    <section class="build-info">
+      <h2 class="block-title">버전 및 연결 상태</h2>
+      <p id="buildStatus" role="status"></p>
+    </section>
+    <section id="updates" class="updates" hidden>
+      <button id="updateBubble" type="button" aria-expanded="false">업데이트 내용이 있어요</button>
+      <div id="updateDetails" hidden><strong id="updateTitle"></strong><ul id="updateNotes"></ul><a id="updateLink" target="_blank" rel="noopener noreferrer" hidden>업데이트 페이지</a></div>
     </section>
 
     <section class="block about">

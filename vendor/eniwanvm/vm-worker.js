@@ -199,6 +199,7 @@ export class WorkerVMController {
 
             case 'SET_OPTIONS': {
                 if (!this.vm) return;
+                if (msg.resetClock) this.vm.lastNowMs = -1;
                 if (typeof msg.dutCompatibility === 'boolean') { this.vm.dutCompatibility = msg.dutCompatibility; this.vm.dutStartupProbeOnly = false; }
                 if (typeof msg.dutStartupProbeOnly === 'boolean') this.vm.dutStartupProbeOnly = msg.dutStartupProbeOnly;
                 if (msg.computeLevel) this.vm.computeLevel = msg.computeLevel;

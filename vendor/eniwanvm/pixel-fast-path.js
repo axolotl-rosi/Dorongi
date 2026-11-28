@@ -140,6 +140,9 @@ export class PixelCommandBuffer {
      * 대각선이면 일반 세그먼트로 기록한다.
      */
     addLine(x0, y0, x1, y1, width, color) {
+        // A zero-distance pen move is not a stamp. In particular, an empty HP
+        // remainder must not become a width-sized rectangle beyond the bar.
+        if (x0 === x1 && y0 === y1) return false;
         if (Math.abs(y0 - y1) < EPSILON) {
             return this.addSpan(x0, x1, y0, width, color);
         }

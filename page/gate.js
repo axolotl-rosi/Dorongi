@@ -29,6 +29,14 @@ const NAMES_SHOWN = 3;
  *   `run`이 false면 호출자는 iframe에 주소를 돌려줘야 한다. `reason`은 사용자에게
  *   그대로 보여 줄 한 줄, `code`는 검증·집계용 기계 이름이다.
  */
+/** Normalized Entry scripts are arrays of block chains. Empty artwork does
+ * not need a VM or a compiler; loose non-event blocks still use the full gate. */
+export function hasProjectBlocks(project) {
+    return (project.objects || []).some(object => Array.isArray(object.script)
+        && object.script.some(chain => Array.isArray(chain)
+            && chain.some(block => block && typeof block.type === 'string' && block.type.length > 0)));
+}
+
 export function decideGate({ analysis, program, force = false }) {
     const m = analysis?.metrics ?? {};
 

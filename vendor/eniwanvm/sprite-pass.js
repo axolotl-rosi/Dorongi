@@ -473,6 +473,7 @@ export class TextureCache {
 
     _load(src) {
         return new Promise((resolve) => {
+            if (this.disposed) { resolve(); return; }
             if (!this.ImageCtor) {
                 this.failed.set(src, 'Image 생성자가 없다(브라우저 밖)');
                 resolve();
@@ -509,6 +510,7 @@ export class TextureCache {
                 img.crossOrigin = 'anonymous';
                 img.onload = () => {
                     if (done) return;
+                    if (this.disposed) { finish(); return; }
                     let reason = '';
                     try {
                         this._upload(src, img);
@@ -527,6 +529,7 @@ export class TextureCache {
                 };
                 img.onerror = () => {
                     if (done) return;
+                    if (this.disposed) { finish(); return; }
                     if (!isFallback && this.fallbacks.has(src)) {
                         tryLoad(this.fallbacks.get(src), true);
                         return;
@@ -603,6 +606,7 @@ export class TextureCache {
     }
 
     dispose() {
+        this.disposed = true;
         globalThis.document?.fonts?.removeEventListener?.('loadingdone',this._fontReady);
         for(const {tex} of this.textTextures.values())this.gl.deleteTexture(tex);
         this.textTextures.clear();
@@ -1290,7 +1294,8 @@ export function pickEntityAt(vm, x, y, hasSceneCompletedPen = false) {
                 vm.entScaleX[e], vm.entScaleY[e], vm.entRot[e],
                 regX, regY,
             );
-            if (pointInQuad(quad, x, y)) return e;
+            if (pointInQuad(quad, x, y) && (object.objectType === 'textBox'
+                || !vm.spriteAlphaHitTest || vm.spriteAlphaHitTest(e, x, y))) return e;
     }
     return -1;
 }

@@ -53,10 +53,31 @@ export function thumbUrl(thumb) {
     if (typeof thumb !== 'string' || !thumb) return null;
     try {
         const url = new URL(thumb, location.origin);
-        return url.origin === location.origin ? url.href : null;
+        if (/\/img\/defaultOgImage\.png$/i.test(url.pathname)) return null;
+        return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin === location.origin ? url.href : null;
     } catch {
         return null;
     }
+}
+
+export function projectThumbnailCandidates(thumb, doc = document, {projectId, nativeCover} = {}) {
+    const pageImages = Array.from(doc.querySelectorAll(
+        'meta[property="og:image"], meta[name="twitter:image"], meta[property="twitter:image"]',
+    ), node => thumbUrl(node.content)).filter(href => {
+        if (!href) return false;
+        const match = /^\/uploads\/thumb\/[^/]+\/([a-f\d]{24})\./i.exec(new URL(href).pathname);
+        return !projectId || !match || match[1].toLowerCase() === String(projectId).toLowerCase();
+    });
+    // A page can already have requested its cover before the engine switch.
+    // Ignore adjacent recommendations, avatars and covers for other works.
+    const loaded = projectId ? (doc.defaultView?.performance?.getEntriesByType('resource') || [])
+        .map(entry => thumbUrl(entry.name)).filter(href => {
+            if (!href) return false;
+            const {pathname} = new URL(href);
+            return pathname.startsWith('/uploads/thumb/')
+                && pathname.split('/').at(-1)?.split('.')[0] === projectId;
+        }) : [];
+    return [...new Set([nativeCover, ...pageImages, thumb, ...loaded].map(thumbUrl).filter(Boolean))];
 }
 
 async function ask(query, id, groupId, fetchImpl) {
@@ -73,7 +94,10 @@ async function ask(query, id, groupId, fetchImpl) {
 
 export async function fetchWork(id, groupId = null, { fetchImpl } = {}) {
     const doFetch = fetchImpl || ((...args) => fetch(...args));
-    let { work, failure } = await ask(SELECT_PROJECT(OPTIONAL_FIELDS), id, groupId, doFetch);
+    let { work, failure } = await ask(SELECT_PROJECT(OPTIONAL_FIELDS + '\n    messages'), id, groupId, doFetch);
+    if (!work && failure) {
+        ({ work, failure } = await ask(SELECT_PROJECT(OPTIONAL_FIELDS), id, groupId, doFetch));
+    }
     if (!work && failure) {
         ({ work, failure } = await ask(SELECT_PROJECT(SCENES_FIELD), id, groupId, doFetch));
     }
@@ -82,5 +106,11 @@ export async function fetchWork(id, groupId = null, { fetchImpl } = {}) {
     }
     if (failure) throw new Error(failure);
     if (!work) throw new Error('작품을 찾을 수 없습니다 (비공개이거나 삭제된 작품일 수 있습니다)');
+    const usesCluster = value => /get_cluster_centriod_/.test(typeof value === 'string' ? value : JSON.stringify(value ?? []));
+    if (work.objects?.some(object => usesCluster(object.script)) || work.functions?.some(fn => usesCluster(fn.content))) {
+        const query = 'query SELECT_PROJECT($id: ID!, $groupId: ID) { project(id: $id, groupId: $groupId) { learning } }';
+        const { work: modelWork } = await ask(query, id, groupId, doFetch).catch(() => ({}));
+        if (modelWork?.learning) work.learning = modelWork.learning;
+    }
     return work;
 }

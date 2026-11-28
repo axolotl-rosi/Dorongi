@@ -12,8 +12,9 @@
  * 되돌아간다. 그래서 작품 id로 센 뒤 같은 실행기를 새 자리로 옮겨 심는다.
  */
 
-import { mountPlayer, COMPUTE_LEVELS } from './player.js';
+import { normalizeAppearance, normalizeTurboSetting, mountPlayer, COMPUTE_LEVELS } from './player.js';
 import { setCapturedEntSource } from './current-project.js';
+import './workspace.js';
 
 const HOST_SELECTOR = '[data-eniwanvm-project]';
 
@@ -52,13 +53,14 @@ function sanitizeSettings(raw) {
     const pick = (value, allowed, fallback) => allowed.includes(value) ? value : fallback;
     return {
         computeLevel: compute === 0 || COMPUTE_LEVELS.includes(compute) ? compute : 0,
-        turbo: Number.isFinite(speed) ? Math.max(1, Math.min(16, speed)) : 1,
+        turbo: normalizeTurboSetting(speed),
         force: s.force === true,
         boostMode: s.boostMode === true,
         deviceType: pick(s.deviceType, ['auto', 'desktop', 'tablet', 'mobile'], 'auto'),
         touchMode: pick(s.touchMode, ['auto', 'on', 'off'], 'auto'),
         renderMode: pick(s.renderMode, ['auto', '60', '120', 'max'], 'auto'),
         renderQuality: pick(s.renderQuality, ['auto', '1', '0.75', '0.5'], 'auto'),
+        ...normalizeAppearance(s),
         tessMode: pick(s.tessMode, ['auto', 'on', 'off'], 'auto'),
         dutMode: pick(s.dutMode === true ? 'on' : s.dutMode === false ? 'off' : s.dutMode, ['auto', 'on', 'off'], 'auto'),
         dororongMode: s.dororongMode === true,
@@ -85,6 +87,7 @@ function scan() {
     /** 지금 문서에 있는 자리들. 같은 작품의 자리가 둘이면 먼저 것만 쓴다. @type {Map<string, HTMLElement>} */
     const live = new Map();
     for (const host of document.querySelectorAll(HOST_SELECTOR)) {
+        if (host.dataset.eniwanvmState === 'native' || host.dataset.eniwanvmState === 'error') continue;
         const id = host.dataset.eniwanvmProject;
         const previous = hostRoutes.get(host);
         if (staleHosts.get(host) === id && previous?.path !== activePath) continue;
@@ -104,22 +107,34 @@ function scan() {
         const existing = players.get(id);
         if (existing) {
             existing.attach(host);
+            useExternalEngineSwitch(existing,id);
             continue;
         }
 
-        players.set(id, mountPlayer(
-            host,
-            id,
-            host.dataset.eniwanvmGroup ?? null,
-            readSettings(host),
-            // 관문이 막았다 → 격리 월드가 iframe에 주소를 돌려준다. 여기서 먼저
-            // 내려야 무대와 WebGL 컨텍스트가 남지 않는다.
-            (reason) => {
-                players.get(id)?.dispose();
-                players.delete(id);
-                post({ __eniwanvm: 'fallback', id, reason });
-            },
-        ));
+        let player = null;
+        const fallback = (reason, options = {}) => {
+            if (player && players.get(id) !== player) return;
+            // Block mutation-driven remounts before removing the player DOM.
+            host.dataset.eniwanvmState = 'native';
+            players.delete(id);
+            try { player?.dispose(); } catch (error) { console.warn('[Dorongi] dispose:', error); }
+            post({ __eniwanvm: 'fallback', id, requested: options.userRequested === true, reason: String(reason || '실행기를 시작하지 못했습니다').slice(0,200) });
+        };
+        try {
+            player = mountPlayer(host,id,host.dataset.eniwanvmGroup ?? null,readSettings(host),fallback);
+            useExternalEngineSwitch(player,id);
+            if (host.dataset.eniwanvmState === 'native') player?.dispose();
+            else players.set(id,player);
+        } catch (error) { fallback(`실행기 전환 실패: ${error?.message || error}`); }
+    }
+}
+
+function useExternalEngineSwitch(player,id) {
+    for (const row of document.querySelectorAll('[data-eniwanvm-engine-for]')) {
+        if (row.dataset.eniwanvmEngineFor !== id) continue;
+        const button = row.querySelector?.('button');
+        if (button) player?.useExternalEngineSwitch?.();
+        return;
     }
 }
 
@@ -151,11 +166,17 @@ window.addEventListener('message', (event) => {
         return;
     }
     if (data.__eniwanvm === 'settings') {
-        const settings = sanitizeSettings(data.settings);
-        // A later remount must not reload the host's initial, stale toggles.
-        const encoded = JSON.stringify(settings);
-        for (const host of document.querySelectorAll(HOST_SELECTOR)) host.dataset.eniwanvmSettings = encoded;
-        for (const player of players.values()) player.setSettings(settings);
+        const patch = data.settings ?? {};
+        for (const host of document.querySelectorAll(HOST_SELECTOR)) {
+            const settings = sanitizeSettings({ ...readSettings(host), ...patch });
+            host.dataset.eniwanvmSettings = JSON.stringify(settings);
+            const live = { ...settings };
+            // An omitted appearance field is not an instruction to repaint.
+            for (const key of ['themeMode', 'themePalette']) {
+                if (!Object.hasOwn(patch, key)) delete live[key];
+            }
+            players.get(host.dataset.eniwanvmProject)?.setSettings(live);
+        }
         return;
     }
     if (data.__eniwanvm === 'stats-ask') {

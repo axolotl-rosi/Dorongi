@@ -23,6 +23,9 @@ export const OP_YIELD = 1;       // 이 틱 끝 — 다음 틱에 이 다음 명
 export const YIELD_DUT_FINITE_LOOP = 1;
 // Bounded cumulative pen scan: may batch only in an explicit acceleration mode.
 export const YIELD_PEN_SCAN = 2;
+// Entry table append/insert blocks return a Promise; their mutation is visible
+// immediately, but the continuation runs on the next executor turn.
+export const YIELD_TABLE_ASYNC = 3;
 export const OP_JMP = 2;         // a=대상
 export const OP_JZ = 3;          // a=조건reg b=대상 (거짓이면 점프)
 export const OP_JNZ = 4;         // a=조건reg b=대상
@@ -220,6 +223,9 @@ export const OP_NEIGHBORSCENE = 158;  // a=+1 next / -1 prev
 export const OP_TABLEVISIBLE = 159;   // a=table b=0 close / 1 table / 2 chart
 export const OP_BOOLSTR = 160;        // a=dst b=src — Entry get_boolean_value 표준 문자열 ("TRUE"/"FALSE")
 export const OP_RUNTIMEFAULT = 161;   // a=diagnostic string index; fail only if reached
+export const OP_TABLESAVE = 162;      // a=table — save this VM's table reset baseline
+export const OP_CLUSTER = 163;       // a=dst b=first argument c=count; -1=center, 0=size
+export const OP_EXTENSION_READ = 164; // a=dst b=operation name c=first argument
 
 // OP_DATE 필드 번호. 엔진 `get_date`와 같은 순서·같은 보정이다
 // (월은 +1, **요일은 0~6 그대로** — 엔진이 `getDay()`를 보정 없이 돌려준다).
@@ -327,7 +333,12 @@ export const HOST_GIVEN_FILE = 22;
 export const HOST_GIVEN_FILE_NAME = 23;
 export const HOST_ASK_STATUS = 24;
 export const HOST_RESOURCES_READY = 25; // internal archive-loader readiness bridge
-export const HOST_SLOTS = 26;
+export const HOST_GIVEN_FILE_TYPE = 26;
+export const HOST_TESS_DELTA_X = 27;
+export const HOST_TESS_DELTA_Y = 28;
+export const HOST_TESS_SCROLL_X = 29;
+export const HOST_TESS_SCROLL_Y = 30;
+export const HOST_SLOTS = 31;
 
 /**
  * **숫자가 아니라 문자**를 담는 슬롯.
@@ -345,6 +356,7 @@ export const HOST_IS_STRING = (() => {
     mask[HOST_ANSWER] = 1;
     mask[HOST_GIVEN_FILE] = 1;
     mask[HOST_GIVEN_FILE_NAME] = 1;
+    mask[HOST_GIVEN_FILE_TYPE] = 1;
     mask[HOST_ASK_STATUS] = 1;
     mask[HOST_NICKNAME] = 1;
     return mask;
@@ -418,7 +430,7 @@ export const OP_NAMES = (() => {
         OP_TABLECOEFF, OP_TABLELOOKUP, OP_OBJECTCLICKED, OP_POINTTO,
         OP_BGM, OP_STOPBGM, OP_BROADCASTWAIT, OP_NEIGHBORSCENE, OP_TABLEVISIBLE,
         OP_BOOLSTR,
-        OP_RUNTIMEFAULT,
+        OP_RUNTIMEFAULT, OP_TABLESAVE, OP_CLUSTER, OP_EXTENSION_READ,
     OP_TOUCHING,
     })) names[v] = k.slice(3);
     return names;

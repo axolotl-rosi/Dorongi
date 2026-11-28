@@ -13,20 +13,24 @@
  *   4. 되면 무대를 붙이고 입력을 연결한다
  */
 
-import { EniwanRuntime } from '../vendor/eniwanvm/runtime.js';
+import { EniwanRuntime, normalizeTurboSetting } from '../vendor/eniwanvm/runtime.js';
+export { normalizeTurboSetting };
 import { normalizeProject } from '../vendor/eniwanvm/project.js';
-import { fetchWork, thumbUrl } from './entry-project.js';
+import { fetchWork, projectThumbnailCandidates } from './entry-project.js';
+import { createExtensionReader } from './extension-read.js';
 import { readCurrentEntryProject } from './current-project.js';
+import { mountUpdateNotice } from './update-notice.js';
 import { fetchNickname } from './entry-user.js';
-import { decideGate } from './gate.js';
+import { decideGate, hasProjectBlocks } from './gate.js';
 import { mountFileAsk } from './file-ask.js';
 import { mountKeyboardToast, canShowNumpadNotice } from './keyboard-toast.js';
+import { runtimeDiagnostics } from './diagnostics.js';
 
 /** `HOST_NICKNAME` — vendor/eniwanvm/isa.js와 같은 번호여야 한다. */
 const HOST_NICKNAME = 17;
 const CHEVRON = '<svg class="ev-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4 Q1.5 3.5 2.5 3.5 L9.5 3.5 Q10.5 3.5 10 4.5 L6.5 8.5 Q6 9 5.5 8.5 Z"/></svg>';
-const DORONGI_VERSION = '5.10.4';
-const DORONGI_BUILD = '20261102.keyboard3';
+const DORONGI_VERSION = '5.10.27';
+const DORONGI_BUILD = '20261128.text-play2';
 
 const ICON = {
     play: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.8 3.2 12.6 8l-7.8 4.8Z"/></svg>',
@@ -63,8 +67,38 @@ Object.assign(ICON, {
 
 let settingsControlSequence = 0;
 
-export const TURBO = Array.from({ length: 16 }, (_, i) => i + 1);
+export const TURBO = Array.from({ length: 33 }, (_, i) => i - 16).filter(value => value !== 0);
 export const COMPUTE_LEVELS = [1, 2, 3, 4, 5];
+const THEMES = [
+    ['fog', 'Fog', 'fog-dark'],
+    ['sage', 'Sage', 'sage-dark'],
+    ['oat', 'Oat', 'oat-dark'],
+    ['dusty-rose', 'Dusty Rose', 'dusty-rose-dark'],
+    ['iris', 'Iris', 'iris-dark'],
+    ['deep-teal', 'Deep Teal', 'deep-teal-dark'],
+    ['rose-pine', 'Rose', 'rose-pine-dark'],
+    ['catppuccin', 'Mocha', 'catppuccin-dark'],
+    ['solarized', 'Solar', 'solarized-dark'],
+];
+const LEGACY_PALETTES = Object.freeze({
+    plum: 'dusty-rose', teal: 'deep-teal', stone: 'oat', cloud: 'fog',
+    blue: 'fog', clay: 'iris', cyan: 'deep-teal', indigo: 'iris',
+    ruby: 'dusty-rose', orange: 'oat',
+});
+export function normalizeAppearance(source = {}) {
+    source = source && typeof source === 'object' ? source : {};
+    const legacy = typeof source.theme === 'string' ? source.theme : '';
+    const legacyKey = legacy === 'navy' ? 'cloud' : legacy.replace(/-dark$/, '');
+    const palette = value => {
+        const id = LEGACY_PALETTES[value] ?? value;
+        return THEMES.some(([key]) => key === id) ? id : null;
+    };
+    return {
+        themeMode: ['light', 'dark'].includes(source.themeMode) ? source.themeMode :
+            palette(legacyKey) && (legacy === 'navy' || legacy.endsWith('-dark')) ? 'dark' : 'light',
+        themePalette: palette(source.themePalette) ?? palette(legacyKey) ?? 'fog',
+    };
+}
 
 const fmtInt = (n) => Math.round(n).toLocaleString('ko-KR');
 
@@ -88,6 +122,7 @@ function dropdown(parent, label, values, format, initial, onPick) {
     const wrap = el('label', 'ev-select-field', parent);
     el('span', 'ev-select-label', wrap).textContent = label;
     const select = el('select', 'ev-select', wrap);
+    select.setAttribute('aria-label', label);
     for (const value of values) {
         const option = el('option', '', select);
         option.value = String(value);
@@ -102,13 +137,17 @@ function numberField(parent, label, initial, onPick) {
     const wrap = el('label', 'ev-select-field ev-number-field', parent);
     el('span', 'ev-select-label', wrap).textContent = label;
     const input = el('input', 'ev-number-input', wrap);
+    input.setAttribute('aria-label', label);
+    const unit = el('span', 'ev-number-unit', wrap);
+    unit.setAttribute('aria-hidden', 'true');
+    unit.textContent = '×';
     input.type = 'number';
-    input.min = '1';
+    input.min = '-16';
     input.max = '16';
     input.step = '1';
     input.value = String(initial);
     const commit = () => {
-        const value = Math.max(1, Math.min(16, Math.round(Number(input.value) || 1)));
+        const value = normalizeTurboSetting(Math.round(Number(input.value)));
         input.value = String(value);
         onPick(value);
     };
@@ -283,13 +322,15 @@ function settingSegments(parent, label, description, options, initial, onPick) {
     const title = el('strong', '', copy);
     title.id = `${id}-label`;
     title.textContent = label;
-    const hint = el('small', '', copy);
-    hint.id = `${id}-hint`;
-    hint.textContent = description;
     const group = el('div', 'ev-segments', field);
     group.setAttribute('role', 'radiogroup');
     group.setAttribute('aria-labelledby', title.id);
-    group.setAttribute('aria-describedby', hint.id);
+    if (description) {
+        const hint = el('small', '', copy);
+        hint.id = `${id}-hint`;
+        hint.textContent = description;
+        group.setAttribute('aria-describedby', hint.id);
+    }
     group.style.setProperty('--ev-segment-count', String(options.length));
     const inputs = [];
     for (const [key, text, icon] of options) {
@@ -322,14 +363,14 @@ function settingNumber(parent, label, description, initial, onPick) {
     const control = el('span', 'ev-setting-number', field);
     const input = el('input', 'ev-number-input', control);
     input.type = 'number';
-    input.min = '1';
+    input.min = '-16';
     input.max = '16';
     input.step = '1';
     input.value = String(initial);
     input.setAttribute('aria-label', label);
     describeSetting(input, copy, label);
     input.addEventListener('change', () => {
-        const value = Math.max(1, Math.min(16, Math.round(Number(input.value) || 1)));
+        const value = normalizeTurboSetting(Math.round(Number(input.value)));
         input.value = String(value);
         onPick(value);
     });
@@ -430,10 +471,12 @@ function requestVersionCheck() {
  * @param {{computeLevel:number, turbo:number, force:boolean}} settings
  * @param {(reason:string)=>void} onFallback 관문이 막았을 때 — 호출자가 원본으로 돌린다
  */
-export function mountPlayer(host, projectId, groupId, settings, onFallback) {
+export function mountPlayer(host, projectId, groupId, settings, onFallback, initialSource = null) {
     let updateBlocked = false;
     const versionCheckPromise = requestVersionCheck();
-    const root = el('div', 'ev-player is-idle', host);
+    const root = el('div', 'ev-player is-idle has-image-actions', host);
+    let updateNotice;
+    let updateNoticeDismissed = false;
     const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const layerTransitions = new Map();
     // The logical state changes immediately. Only the presentation continues fading out.
@@ -494,6 +537,12 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         root.addEventListener(type, (e) => e.stopPropagation());
     }
 
+    let settingsWheelFrame = 0;
+    let settingsWheelTop = 0;
+    const cancelSettingsWheel = () => {
+        cancelAnimationFrame(settingsWheelFrame);
+        settingsWheelFrame = 0;
+    };
     root.addEventListener('wheel', (event) => {
         if (event.ctrlKey || event.metaKey) return; // Keep browser zoom available.
         event.preventDefault();
@@ -504,6 +553,28 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             const y = /auto|scroll/.test(css.overflowY) && node.scrollHeight > node.clientHeight;
             const x = /auto|scroll/.test(css.overflowX) && node.scrollWidth > node.clientWidth;
             if (y || x) {
+                if (node.classList.contains('ev-settings-body') && y && event.deltaY && event.deltaMode !== 2 &&
+                    (event.deltaMode === 1 || Math.abs(event.deltaY) >= 80) && !event.deltaX) {
+                    const step = Math.max(-56, Math.min(56, event.deltaY * unit));
+                    const start = node.scrollTop;
+                    const top = settingsWheelFrame ? settingsWheelTop : start;
+                    cancelSettingsWheel();
+                    settingsWheelTop = Math.max(0, Math.min(node.scrollHeight - node.clientHeight, top + step));
+                    if (reducedMotion()) {
+                        node.scrollTop = settingsWheelTop;
+                        break;
+                    }
+                    const startedAt = performance.now();
+                    const move = (now) => {
+                        const progress = Math.max(0, Math.min(1, (now - startedAt) / 145));
+                        const eased = 1 - (1 - progress) ** 3;
+                        node.scrollTop = start + (settingsWheelTop - start) * eased;
+                        settingsWheelFrame = progress < 1 && root.isConnected ? requestAnimationFrame(move) : 0;
+                    };
+                    settingsWheelFrame = requestAnimationFrame(move);
+                    break;
+                }
+                cancelSettingsWheel();
                 node.scrollBy({ top: y ? event.deltaY * unit : 0, left: x ? event.deltaX * unit : 0, behavior: 'instant' });
                 break;
             }
@@ -540,6 +611,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     const cover = el('div', 'ev-cover', stageWrap);
     const coverArt = el('div', 'ev-cover-art', cover);
     const coverCard = el('section', 'ev-cover-card', cover);
+    coverCard.hidden = true;
     const coverLogo = el('img', 'ev-cover-logo', coverCard);
     coverLogo.src = new URL('../Dorongi.png', import.meta.url).href;
     coverLogo.alt = 'Dorongi';
@@ -567,12 +639,15 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     const goButton = el('button', 'ev-go', coverFooter);
     goButton.type = 'button';
     goButton.hidden = true;
-    goButton.innerHTML = `${ICON.play}<span>실행</span>`;
+    goButton.setAttribute('aria-label', '시작하기');
+    goButton.innerHTML = `${ICON.play}<span>시작하기</span>`;
     const coverQuick = el('div', 'ev-cover-quick', coverFooter);
-    coverQuick.hidden = true;
-    const coverBoost = el('button', 'ev-cover-quick-button', coverQuick);
+    const coverBoost = el('button', 'ev-engine-control', coverQuick);
     coverBoost.type = 'button';
+    coverBoost.hidden = true;
     coverBoost.setAttribute('role', 'switch');
+    el('span', '', coverBoost).textContent = '부스트 모드';
+    el('span', 'ev-control-track', coverBoost).setAttribute('aria-hidden', 'true');
     const coverSettings = el('button', 'ev-cover-settings', coverFooter);
     coverSettings.type = 'button';
     coverSettings.disabled = true;
@@ -580,36 +655,40 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
 
     const pauseOverlay = el('div', 'ev-pause-overlay', stageWrap);
     pauseOverlay.hidden = true;
-    const pauseCard = el('div', 'ev-pause-card', pauseOverlay);
+    const pauseCard = el('button', 'ev-pause-card', pauseOverlay);
+    pauseCard.type = 'button';
+    pauseCard.setAttribute('aria-label', '일시정지됨. 이어하기');
     const pauseLogo = el('img', 'ev-pause-logo', pauseCard);
     pauseLogo.src = new URL('../Dorongi.png', import.meta.url).href;
     pauseLogo.alt = 'Dorongi';
-    const pauseTitle = el('div', 'ev-pause-title', pauseCard);
+    const pauseTitle = el('span', 'ev-pause-title', pauseCard);
     pauseTitle.textContent = '일시정지됨';
     const resumeFromPause = (event) => {
         if (event) {
             event.preventDefault();
             event.stopPropagation();
         }
-        if (!runtime || !booted) return;
-        if (stopped) { stopButton.click(); return; }
         startWork();
     };
-    pauseOverlay.addEventListener('pointerdown', resumeFromPause);
     pauseOverlay.addEventListener('click', resumeFromPause);
 
     const dock = el('div', 'ev-dock', root);
     const dockLeft = el('div', 'ev-dock-side', dock);
-    const playButton = iconButton(dockLeft, 'ev-play', '실행', ICON.play);
+    const playButton = iconButton(dockLeft, 'ev-play', '시작하기', ICON.play);
     const stopButton = iconButton(dockLeft, 'ev-stop', '정지하기', ICON.stop);
     playButton.classList.add('ev-control-btn');
     stopButton.classList.add('ev-control-btn');
+    el('span', '', playButton).textContent = '시작하기';
     stopButton.innerHTML = `${ICON.stop}<span>정지하기</span>`;
     playButton.disabled = true;
     stopButton.disabled = true;
 
     const dockMid = el('div', 'ev-dock-mid', dock);
     const dockRight = el('div', 'ev-dock-side ev-dock-right', dock);
+    const originButton = el('button', 'ev-engine-control ev-dock-origin', dockRight);
+    originButton.type = 'button';
+    originButton.textContent = '원본으로 실행';
+    originButton.title = '엔트리 원본 실행기로 전환';
     const volumeControl = el('div', 'ev-volume', dockRight);
     const volumeIcon = iconButton(volumeControl, 'ev-volume-icon', '음량 조절', ICON.sound);
     const volumePopover = el('div', 'ev-volume-popover', volumeControl);
@@ -631,10 +710,25 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
 
     let runtime = null;
     let disposed = false;
+    versionCheckPromise.then(info => {
+        if (disposed) return;
+        updateNotice = mountUpdateNotice(root, info, DORONGI_VERSION);
+        if (updateNoticeDismissed) updateNotice.dismiss?.();
+    });
     let booted = false;
     let stopped = false;
     let loadGeneration = 0;
     let lastStats = null;
+    let reportedFirstFrame = false;
+    let diagnosticGraphics = null;
+    function recordDiagnostic(phase) {
+        if (disposed) return;
+        root.dataset.eniwanvmPhase = phase;
+        const report = runtimeDiagnostics(runtime, globalThis, diagnosticGraphics);
+        if (runtime?.gl) diagnosticGraphics = report.graphics;
+        window.postMessage({ __eniwanvm: 'diagnostic', build: DORONGI_BUILD, phase,
+            report: JSON.stringify(report) }, location.origin);
+    }
     let computeSelect = null;
     let speedSelect = null;
     let coverCompute = null;
@@ -670,11 +764,12 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         ...settings,
         computeSetting: savedCompute, // 0은 작품 분석에 따른 자동 추천
         computeLevel: savedCompute || 3,
-        turbo: Math.max(1, Math.min(16, Number(settings.turbo) || 1)),
+        turbo: normalizeTurboSetting(settings.turbo),
         // Eniwan's fast execution is independent from Entry's project-visible
         // "boost mode" flag. A normal Entry player reports this as off; only
         // report on when the user explicitly selected it.
         boostMode: settings.boostMode === true,
+        ...normalizeAppearance(settings),
         deviceMode: ['auto', 'desktop', 'tablet', 'mobile'].includes(settings.deviceType)
             ? settings.deviceType : 'auto',
         touchMode: ['auto', 'on', 'off'].includes(settings.touchMode) ? settings.touchMode : 'auto',
@@ -700,7 +795,10 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         const hz = current.renderMode === '60' ? 60 : current.renderMode === '120' ? 120 : 0;
         runtime?.setRenderHz(hz);
     };
-    const applyRenderQuality = () => runtime?.setRenderQuality(current.renderQuality);
+    const applyRenderQuality = () => {
+        runtime?.setRenderQuality(current.renderQuality);
+        if (runtime?.vm && !runtime.running) runtime.renderStaticFrame();
+    };
     const isDororongActive = () => current.turbo > 1 || current.dororongMode;
     const syncDororongMode = () => {
         const active = isDororongActive();
@@ -715,11 +813,11 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             input.closest('label')?.classList.toggle('is-auto', automatic);
         }
     };
-    const persistSettings = () => {
+    const persistSettings = (patch) => {
         updateSettingsSummary();
         window.postMessage({
         __eniwanvm: 'settings-save',
-        settings: {
+        settings: patch ?? {
             computeLevel: current.computeSetting,
             turbo: current.turbo,
             force: current.force === true,
@@ -912,7 +1010,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
 
     function updateSettingsSummary() {
         updateSummaryValue(summaryValues[0], `${current.computeLevel}단계`);
-        updateSummaryValue(summaryValues[1], `${current.turbo}배`);
+        updateSummaryValue(summaryValues[1], current.turbo < 0 ? `1/${-current.turbo}배` : `${current.turbo}배`);
         updateSummaryValue(summaryValues[2], current.preserveLoopYield ? '틱 단위' : '연속');
         updateRecommendedBorders();
         updateSummaryValue(modeSummaryValues[0], isDororongActive() ? '켜짐' : '꺼짐');
@@ -1001,8 +1099,8 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     settingsCompute.classList.add('ev-compute-segments');
     const computeSelection = movingChoice(settingsCompute, [...settingsCompute.querySelectorAll('.ev-segment')], option => option.querySelector('input').checked);
     const settingsTurbo = settingNumber(executionSettings, '실행 배속',
-        '작품의 진행 속도를 바꿔요. 1~16배로 설정할 수 있어요.', current.turbo, (value) => {
-            current.turbo = Math.max(1, Math.min(16, Number(value) || 1));
+        '1~16은 빠르게, -1~-16은 느리게 실행해요. -4는 4배 느리게, 0은 기본 속도예요.', current.turbo, (value) => {
+            current.turbo = normalizeTurboSetting(value);
             runtime?.setTurbo(current.turbo);
             syncDororongMode();
             speedSelect?.select(current.turbo);
@@ -1027,6 +1125,31 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     executionSettings.insertBefore(preserveLoopYieldToggle.closest('.ev-setting-row'), settingsTurbo.closest('.ev-setting-row'));
 
     const displaySettings = settingsSection('화면·소리', '화면 갱신 · 화질 · 음량');
+    const themeMode = settingSegments(displaySettings, '밝기', '',
+        [['light', '라이트'], ['dark', '다크']], current.themeMode, value => saveAppearance('themeMode', value));
+    themeMode.classList.add('ev-theme-mode');
+    themeMode.parentElement.classList.remove('ev-setting-stacked');
+    const themeSelect = settingSegments(displaySettings, '색 테마', '',
+        THEMES.map(([id, name]) => [id, name]), current.themePalette, value => saveAppearance('themePalette', value));
+    themeSelect.classList.add('ev-theme-palette');
+    for (const input of themeSelect.querySelectorAll('input')) input.parentElement.dataset.swatch = input.value;
+    function saveAppearance(key, value) {
+        applyAppearance({ [key]: value });
+        persistSettings({ [key]: value });
+    }
+    function applyAppearance({ themeMode: mode, themePalette: palette }) {
+        if (mode !== undefined) {
+            current.themeMode = mode;
+            root.dataset.mode = mode;
+            themeMode.value = mode;
+        }
+        if (palette !== undefined) {
+            current.themePalette = palette;
+            root.dataset.palette = palette;
+            themeSelect.value = palette;
+        }
+    }
+    applyAppearance(current);
     const renderModeSelect = settingSelect(displaySettings, '화면 표시 속도',
         '화면을 갱신하는 횟수예요. 작품의 진행 속도와는 별개예요.',
         [['auto', '자동'], ['60', '60 fps'], ['120', '120 fps'], ['max', '제한 없음']],
@@ -1067,13 +1190,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     environmentSettings.appendChild(coverNotice);
     const boostToggle = settingToggle(environmentSettings, 'Entry 부스트 인식',
         '부스트 모드를 켰을 때의 실행 결과를 보여줘요. 실행 가속은 도로롱·AXOLOTL에서 설정해요.',
-        current.boostMode, (value) => {
-            current.boostMode = value;
-            paintCoverBoost();
-            applyEnvironment();
-            persistSettings();
-            if (runtime?.program) configureEnvironmentNotices(runtime.program);
-        });
+        current.boostMode, setBoostMode);
     const deviceModeSelect = settingSegments(environmentSettings, '기기 인식', `자동 감지 결과: ${detectedDevice === 'desktop' ? 'PC' : detectedDevice === 'tablet' ? '태블릿' : '스마트폰'}`,
         [['auto', '자동', ICON.auto], ['desktop', 'PC', ICON.desktop], ['tablet', '태블릿', ICON.tablet], ['mobile', '스마트폰', ICON.mobile]],
         current.deviceMode, (value) => {
@@ -1129,10 +1246,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         computeSelect?.select(level); coverCompute?.select(level);
         updateSettingsSummary(); persistSettings();
     }
-    const originButton = el('button', 'ev-setting-action', executionSettings);
-    originButton.type = 'button';
-    originButton.textContent = '원본으로 실행';
-    const coverOrigin = el('button', 'ev-cover-origin', coverQuick);
+    const coverOrigin = el('button', 'ev-engine-control ev-cover-origin', coverQuick);
     coverOrigin.type = 'button'; coverOrigin.textContent = '원본으로 실행';
     coverOrigin.onclick = () => originButton.click();
 
@@ -1158,6 +1272,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
 
     function scrollSettingsTo(target, center = false) {
         if (!target) return;
+        cancelSettingsWheel();
         const box = settingsBody.getBoundingClientRect();
         const item = target.getBoundingClientRect();
         const inset = center ? Math.max(0, (settingsBody.clientHeight - item.height) / 2) : 8;
@@ -1168,7 +1283,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         ['반복문 처리', '틱 양보 틱양보 루프 loop yield 모션 물리 애니메이션 너무 빠름 너무 빨라 원래 속도 반복 지연'],
         ['도로롱 모드', '도롱이 도로롱 dororong dorongi 가속 빠르게 부드럽게'],
         ['AXOLOTL MODE', '아홀로틀 아졸로틀 axolotl 최고 성능 극한 반복'],
-        ['실행 배속', '배속 속도 빨리 빠르게 느리게 speed turbo 2배 16배'],
+        ['실행 배속', '배속 속도 빨리 빠르게 느리게 슬로 모션 slow speed turbo 2배 16배'],
         ['화면 표시 속도', 'fps 프레임 화면 갱신 주사율 끊김 끊겨 버벅 버벅거림 렉 렉걸림 부드러움'],
         ['화면 선명도', '화질 해상도 렌더 품질 선명 흐림 뿌옇게 깨짐 quality resolution'],
         ['음량', '소리 사운드 음소거 음악 소리가 안나 소리가안들려 소리안들려 안들림 노래안나와 작음 큼 volume sound mute'],
@@ -1225,7 +1340,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     }
     updateSettingsSummary();
 
-    const settingsFoot = el('footer', 'ev-settings-foot', settingsPanel);
+    const settingsFoot = el('footer', 'ev-settings-foot', settingsBody);
     const resetSettings = el('button', 'ev-setting-reset', settingsFoot);
     resetSettings.type = 'button';
     resetSettings.textContent = '설정 초기화';
@@ -1254,6 +1369,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     let settingsTransitionTimer = 0;
     let settingsReturnFocus = null;
     const openSettings = (section = null, target = null) => {
+        cancelSettingsWheel();
         // Render saved state explicitly; do not trust browser-restored form UI.
         syncDororongMode();
         axolotlModeToggle.checked = current.axolotlMode;
@@ -1289,6 +1405,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     };
     const closeSettings = () => {
         if (settingsShade.hidden || settingsShade.classList.contains('is-closing')) return;
+        cancelSettingsWheel();
         settingsShade.classList.remove('is-open');
         settingsShade.classList.add('is-closing');
         clearTimeout(settingsTransitionTimer);
@@ -1328,6 +1445,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     let panelDrag = null;
     let suppressPanelClickUntil = 0;
     settingsBody.addEventListener('pointerdown', (event) => {
+        cancelSettingsWheel();
         if (event.button !== 0 || event.pointerType === 'touch') return;
         suppressPanelClickUntil = 0;
         if (event.target.closest('input[type="range"],input[type="number"],input[type="text"],select,textarea,[role="slider"]')) return;
@@ -1358,19 +1476,23 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         if (performance.now() < suppressPanelClickUntil) { event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);
 
-    const paintCoverBoost = () => {
-        coverBoost.setAttribute('aria-checked', current.boostMode ? 'true' : 'false');
-        coverBoost.textContent = `부스트 모드 ${current.boostMode ? '켜짐' : '꺼짐'}`;
-    };
-    paintCoverBoost();
-    coverBoost.onclick = () => {
-        current.boostMode = !current.boostMode;
-        boostToggle.checked = current.boostMode;
+    function setBoostMode(value) {
+        current.boostMode = value;
         paintCoverBoost();
         applyEnvironment();
         persistSettings();
-        revealEnvironment(boostToggle.closest('.ev-setting-row'));
         if (runtime?.program) configureEnvironmentNotices(runtime.program);
+    }
+
+    const paintCoverBoost = () => {
+        boostToggle.checked = current.boostMode;
+        coverBoost.setAttribute('aria-checked', current.boostMode ? 'true' : 'false');
+        coverBoost.setAttribute('aria-label', `부스트 모드 ${current.boostMode ? '켜짐' : '꺼짐'}`);
+    };
+    paintCoverBoost();
+    coverBoost.onclick = () => {
+        setBoostMode(!current.boostMode);
+        revealEnvironment(boostToggle.closest('.ev-setting-row'));
     };
 
     function configureEnvironmentNotices(program) {
@@ -1476,6 +1598,8 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         settingsTurbo.value = '1';
         renderModeSelect.value = 'auto';
         renderQualitySelect.value = 'auto';
+        applyAppearance({ themeMode: 'light', themePalette: 'fog' });
+        persistSettings({ themeMode: 'light', themePalette: 'fog' });
         deviceModeSelect.value = 'auto';
         touchModeSelect.value = 'auto';
         diagnosticsToggle.checked = false;
@@ -1679,6 +1803,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     }
 
     function paintOverlays() {
+        if (runtime?.vm?.sceneReadyForPresentation?.() === false) return;
         fileAsk.sync();
         paintTexts();
         paintBubbles();
@@ -1844,6 +1969,7 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     }
 
     function onFrame(m) {
+        if (!reportedFirstFrame) { reportedFirstFrame = true; recordDiagnostic('frame-delivered'); }
         fpsPill.textContent = `화면 ${Math.round(m.fps)} fps · 로직 ${Math.round(m.tickHz)} tps`;
         // 실제 rAF 제출값과 VM tick을 그대로 표시한다. 임의 보정 FPS는 쓰지 않는다.
         fpsPill.classList.toggle('is-bad', m.overruns > 0);
@@ -1903,20 +2029,26 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         if (!on) resetPressureWarning();
         const nextPauseTitle = stopped ? '정지됨' : '일시정지됨';
         const replay = !on && !pauseOverlay.hidden && pauseTitle.textContent !== nextPauseTitle;
-        const label = on ? '일시정지' : (stopped || !cover.hidden ? '실행' : '이어하기');
+        const label = on ? '일시정지' : stopped ? '다시하기' : cover.hidden ? '이어하기' : '시작하기';
         playButton.innerHTML = `${on ? ICON.pause : ICON.play}<span>${label}</span>`;
         playButton.title = label; playButton.setAttribute('aria-label',label);
         root.classList.toggle('is-running',on);
-        if(!on) pauseTitle.textContent = nextPauseTitle;
+        if (!on) {
+            pauseTitle.textContent = nextPauseTitle;
+            pauseCard.setAttribute('aria-label', `${nextPauseTitle}. 이어하기`);
+        }
         transitionLayer(pauseOverlay,!on&&cover.hidden,pauseCard,true,replay);
     }
-    function startWork() {
+    function startWork(restart = false) {
         if (!runtime || !booted || updateBlocked) return;
+        updateNoticeDismissed = true;
+        updateNotice?.dismiss?.();
+        reportedFirstFrame = false;
+        recordDiagnostic('start-request');
         // 반드시 클릭/키 입력의 활성화가 살아 있는 동안 호출해야 한다.
         runtime.unlockAudio?.();
         if (stopped) {
-            // 정지 뒤 새 실행은 보존해 둔 지점이 아니라 작품 처음부터 시작한다.
-            runtime.restart();
+            if (restart) runtime.restart();
             stopped = false;
             root.classList.remove('is-stopped');
             stopButton.innerHTML = `${ICON.stop}<span>정지하기</span>`;
@@ -1925,12 +2057,14 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         }
         resetPressureWarning();
         root.classList.remove('is-idle');
+        stopButton.disabled = false;
         transitionLayer(cover, false, coverCard);
         transitionLayer(pauseOverlay, false, pauseCard, true);
         if (fpsPill.textContent === '—') {
             fpsPill.textContent = '화면 60 fps · 로직 60 tps';
         }
         runtime.start();
+        recordDiagnostic('start-scheduled');
         setRunning(true);
         stageWrap.focus({ preventScroll: true });
     }
@@ -1941,18 +2075,13 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
             runtime.pause();
             setRunning(false);
         } else {
-            startWork();
+            startWork(stopped);
         }
     };
 
     stopButton.onclick = () => {
         if (!runtime || !booted) return;
         if (stopped) {
-            stopped = false;
-            root.classList.remove('is-stopped');
-            stopButton.innerHTML = `${ICON.stop}<span>정지하기</span>`;
-            stopButton.title = '정지하기';
-            stopButton.setAttribute('aria-label', '정지하기');
             startWork();
             return;
         }
@@ -1960,7 +2089,6 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
         stopped = true;
         root.classList.add('is-stopped');
         setRunning(false);
-        pauseTitle.textContent = '정지됨';
         stopButton.innerHTML = `${ICON.undo}<span>정지 취소</span>`;
         stopButton.title = '정지 취소';
         stopButton.setAttribute('aria-label', '정지 취소');
@@ -1978,7 +2106,11 @@ export function mountPlayer(host, projectId, groupId, settings, onFallback) {
     });
 
     originButton.onclick = () => {
-        onFallback('이 작품은 엔트리 원본으로 실행합니다');
+        if (disposed || originButton.disabled) return;
+        originButton.disabled = true;
+        coverOrigin.disabled = true;
+        try { runtime?.pause(); } catch (error) { console.warn('[Dorongi] pause before switch:',error); }
+        onFallback('이 작품은 엔트리 원본으로 실행합니다', { userRequested: true });
     };
 
     function onFullscreen() {
@@ -2105,10 +2237,12 @@ volumeIcon.onclick = (event) => {
 
     let activeStagePointerId = null;
     stageWrap.addEventListener('pointerdown', (e) => {
-        if (!runtime || !booted) return;
+        if (!runtime?.running || !booted || e.button !== 0 || e.isPrimary === false) return;
         // 시작 표지·설정·질문 UI·일시정지 오버레이도 무대 안에 있지만 게임 입력은 아니다.
         // 여기서 pointer capture를 잡으면 오버레이 버튼이나 빈 공간의 클릭이 무대로 잡혀 동작하지 않는다.
-        if (e.target instanceof Element && e.target.closest('.ev-cover, .ev-dock, .ev-ask, .ev-pause-overlay, .ev-settings-shade')) return;
+        if (e.target instanceof Element && e.target.closest('.ev-cover, .ev-dock, .ev-ask, .ev-pause-overlay, .ev-settings-shade, .ev-variables')) return;
+        // Touch capture does not by itself cancel the browser's native pan.
+        if (e.pointerType === 'touch' && e.cancelable) e.preventDefault();
         const p = runtime.setPointerPosition(e.clientX, e.clientY);
         activeStagePointerId = e.pointerId;
         runtime.setPointerDown(true);
@@ -2151,11 +2285,11 @@ volumeIcon.onclick = (event) => {
 
     canvas.addEventListener('wheel', (e) => {
         if (e.ctrlKey || e.metaKey || !runtime?.vm) return;
-        runtime.pushWheel(e.deltaY, e.deltaX);
+        const tessScroll = runtime.pushWheel(e.deltaY, e.deltaX, e.deltaMode);
         runtime.requestInputFrame();
         refreshInputView();
         // 락 중이면 페이지가 스크롤되면 안 된다.
-        if (runtime.input.locked) e.preventDefault();
+        if (runtime.input.locked || tessScroll) e.preventDefault();
     }, { passive: false });
 
     // 붙여넣기를 작품에 넘긴다 — `ev_clipboard`를 쓰는 작품에만 들어간다
@@ -2239,6 +2373,7 @@ volumeIcon.onclick = (event) => {
     function ensureRuntime() {
         if (runtime) return runtime;
         runtime = new EniwanRuntime(canvas, {
+            extensionRead: createExtensionReader((...args) => fetch(...args)),
             onFrame,
             onPaint: paintOverlays,
             onAsk: showAsk,
@@ -2385,11 +2520,20 @@ volumeIcon.onclick = (event) => {
      * 분석 → 컴파일 → 관문. 관문이 막으면 `onFallback`으로 끝내고 무대를 만들지
      * 않는다 — WebGL 컨텍스트를 만든 뒤 버리면 그만큼 그래픽 메모리가 묶인다.
      */
-    async function bootProject(project, label, thumb, generation = loadGeneration) {
+    async function bootProject(project, label, thumbs, generation = loadGeneration) {
         if (disposed || generation !== loadGeneration) return;
         resetPressureWarning();
         fileAsk.hide();
+        cover.classList.remove('shows-initial-stage');
+        coverArt.style.removeProperty('background-image');
         normalizeProject(project);
+        // A static artwork is a normal native-player case, not a VM failure.
+        // The content bridge only explains this when the user explicitly
+        // requested Dorongi; automatic startup quietly returns to Entry.
+        if (!hasProjectBlocks(project)) {
+            onFallback('실행할 블록이 없는 작품입니다. 엔트리 원본으로 실행해 주세요.');
+            return;
+        }
         buildVariableMonitors(project.variables);
         buildTableMonitors(project.tables);
         coverLine.textContent = 'Dorongi로 옮기는 중…';
@@ -2400,7 +2544,7 @@ volumeIcon.onclick = (event) => {
         try {
             result = await ensureRuntime().load(project, label);
         } catch (e) {
-            if (generation !== loadGeneration) return;
+            if (disposed || generation !== loadGeneration) return;
             coverLine.textContent = '';
             showError(`컴파일 실패: ${e?.message ?? e}`);
             return;
@@ -2437,7 +2581,7 @@ volumeIcon.onclick = (event) => {
 
         booted = true;
         coverSettings.disabled = false;
-        coverQuick.hidden = false;
+        coverBoost.hidden = false;
         paintCoverBoost();
         lastStats = {
             fps: 0, frameMs: 0, logicMs: 0, renderMs: 0, triangles: 0, drawCalls: 0,
@@ -2445,7 +2589,24 @@ volumeIcon.onclick = (event) => {
             steps: program.code ? program.code.length : 0, running: false,
         };
         paintCoverStats(analysis, program, compileMs);
-        if (thumb) coverArt.style.backgroundImage = `url("${thumb}")`;
+        const tryCover = index => {
+            if (disposed || generation !== loadGeneration || cover.hidden) return;
+            if (index >= thumbs.length) {
+                if (root.dataset.eniwanvmSource === 'server') {
+                    runtime.renderStaticFrame();
+                    cover.classList.add('shows-initial-stage');
+                }
+                return;
+            }
+            const url = thumbs[index];
+            const image = new Image();
+            image.onload = () => {
+                if (!disposed && generation === loadGeneration) coverArt.style.backgroundImage = `url("${url}")`;
+            };
+            image.onerror = () => tryCover(index + 1);
+            image.src = url;
+        };
+        tryCover(0);
         coverDescription.textContent = '엔트리 작품을 Dorongi VM으로 더 빠르고 안정적으로 실행합니다.';
 
         if (versionStatus?.required) {
@@ -2487,23 +2648,25 @@ volumeIcon.onclick = (event) => {
             goButton.disabled = false;
             goButton.hidden = false;
             playButton.disabled = false;
-            stopButton.disabled = false;
+            stopButton.disabled = root.classList.contains('has-engine-switch');
         }
         // 컴파일과 자산 준비까지만 끝낸다. 작품 로직은 사용자가 가운데 시작
         // 버튼을 누른 뒤에만 돈다. 표지에서 실행 예산을 고를 시간도 보장한다.
         root.classList.add('is-idle');
+        coverCard.hidden = false;
+        recordDiagnostic('ready');
     }
 
     async function load() {
         const generation = ++loadGeneration;
+        coverCard.hidden = true;
         // Prefer the exact project already held by the Entry editor. This keeps
         // unsaved edits and imported projects and avoids a server round trip.
-        const live = await readCurrentEntryProject(projectId);
+        const live = initialSource || await readCurrentEntryProject(projectId);
         if (disposed || generation !== loadGeneration) return;
         if (live) {
             root.dataset.eniwanvmSource = live.source;
-            const pageThumb = thumbUrl(document.querySelector('meta[property="og:image"]')?.content);
-            await bootProject(live.project, live.name, pageThumb, generation);
+            await bootProject(live.project, live.name, projectThumbnailCandidates(live.project.thumb), generation);
             return;
         }
 
@@ -2526,42 +2689,19 @@ volumeIcon.onclick = (event) => {
             {
                 objects: work.objects,
                 variables: work.variables,
+                messages: work.messages,
                 functions: work.functions,
                 scenes: work.scenes,
-        tables: work.tables,
+                tables: work.tables,
+                learning: work.learning,
             },
             String(work.name ?? projectId),
-            thumbUrl(work.thumb),
+            projectThumbnailCandidates(work.thumb, document, {projectId, nativeCover: host.dataset.eniwanvmNativeCover}),
             generation,
         );
     }
 
     transitionLayer(cover, true, coverCard);
-    let restoreNativeLayout = () => {};
-    const bindNativeLayout = () => {
-        restoreNativeLayout();
-        const host = root.parentElement, wrapper = host?.parentElement;
-        const frame = wrapper && Array.from(wrapper.children).find(node => node.tagName === 'IFRAME');
-        if (!host?.classList.contains('ev-host') || !frame) return;
-        const oldHeight = wrapper.style.height, oldFrameHeight = frame.style.height;
-        const update = () => {
-            if (root.classList.contains('is-full')) return;
-            const width = wrapper.clientWidth;
-            if (!width) return;
-            const height = width * 9 / 16;
-            wrapper.style.height = `${height + dock.getBoundingClientRect().height}px`;
-            frame.style.height = `${height}px`;
-        };
-        const observer = new ResizeObserver(update);
-        observer.observe(wrapper); observer.observe(dock);
-        update();
-        restoreNativeLayout = () => {
-            observer.disconnect();
-            wrapper.style.height = oldHeight; frame.style.height = oldFrameHeight;
-            restoreNativeLayout = () => {};
-        };
-    };
-    bindNativeLayout();
     void load();
 
     // ── 바깥에서 쓰는 것 ─────────────────────────────────────────────────
@@ -2578,10 +2718,27 @@ volumeIcon.onclick = (event) => {
         attach(nextHost) {
             if (disposed || !nextHost || root.parentElement === nextHost) return;
             nextHost.appendChild(root);
-            bindNativeLayout();
         },
         reloadLocal() {
             if (!disposed) void load();
+        },
+        useExternalEngineSwitch() {
+            if (!disposed) root.classList.add('has-engine-switch');
+        },
+        async updateSource(source) {
+            if (disposed || !source?.project) return;
+            const resume = runtime?.running === true;
+            initialSource = source;
+            runtime?.stop();
+            booted = false; stopped = false;
+            root.classList.remove('is-stopped', 'is-running');
+            transitionLayer(cover, true, coverCard);
+            transitionLayer(pauseOverlay, false, pauseCard);
+            goButton.disabled = true;
+            // ensureRuntime().load reuses TextureCache / SoundBank. Only the
+            // bytecode, VM state and pen buffers are replaced, not the GL context.
+            await load();
+            if (!disposed && booted && resume) startWork();
         },
 
         setSettings(next) {
@@ -2617,6 +2774,7 @@ volumeIcon.onclick = (event) => {
                 renderModeSelect.value = next.renderMode;
                 applyRenderMode();
             }
+            applyAppearance(next);
             if (next.renderQuality !== current.renderQuality) {
                 current.renderQuality = next.renderQuality;
                 renderQualitySelect.value = next.renderQuality;
@@ -2658,6 +2816,8 @@ volumeIcon.onclick = (event) => {
         dispose() {
             if (disposed) return;
             disposed = true;
+            updateNotice?.dispose();
+            loadGeneration++;
             fileAsk.dispose();
             keyboardToast.dispose();
             computeSelection.dispose(); coverTierSelection?.dispose(); clearTimeout(overviewMotionTimer);
@@ -2676,7 +2836,6 @@ volumeIcon.onclick = (event) => {
             layerTransitions.clear();
             runtime?.dispose();
             runtime = null;
-            restoreNativeLayout();
             root.remove();
         },
     };

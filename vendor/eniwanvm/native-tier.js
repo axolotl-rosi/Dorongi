@@ -77,7 +77,7 @@ function instructionSource(op, a, b, c, consts, strings) {
         case OP_INLIST: return `${x}=v._nativeInList(${b},${z});`;
         case OP_CHARAT: return `${x}=v._nativeCharAt(${y},${z});`;
         case OP_STRLEN: return `${x}=String(${y}??'').length;`;
-        case OP_STRIDX: return `${x}=String(${y}??'').indexOf(String(${z}??''))+1;`;
+        case OP_STRIDX: return `${x}=v._nativeIndexOf(${y},${z});`;
         // These opcodes store the first argument register in `b`; the next
         // two arguments occupy the following consecutive registers. `c` is
         // unused. Reading r0/r1 here corrupted JSON/string parsers after the

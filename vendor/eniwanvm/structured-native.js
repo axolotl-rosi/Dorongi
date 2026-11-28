@@ -451,7 +451,14 @@ export function compileStructuredFunction(fn, meta, environment) {
             for (const [id, name] of candidateLocals) {
                 const assigns = localAssignments.get(id) || [];
                 const isNumericLocalNode = (n) => {
-                    if (numericLiteral(n) !== null) return true;
+                    // Numeric-looking literals such as a saved text block
+                    // with "1" may still be stored as strings in a local.
+                    // Only use unguarded numeric reads for actual numbers.
+                    let literalValue = n;
+                    while (isBlock(literalValue) && ['number','positive_number','text','wildcard_string','wildcard_boolean'].includes(literalValue.type)) {
+                        literalValue = literalValue.params?.[0];
+                    }
+                    if (typeof literalValue === 'number') return Number.isFinite(literalValue);
                     if (!isBlock(n)) return false;
                     const dName = directLocalName(n);
                     if (dName && (numericParamNames.has(dName) || [...candidateLocals.values()].includes(dName))) return true;

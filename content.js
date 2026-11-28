@@ -17,10 +17,21 @@
  */
 
 const api = globalThis.browser ?? globalThis.chrome;
+const CONTENT_BUILD = '20261128.text-play2';
+const CONTENT_VERSION = api.runtime.getManifest?.().version || 'unknown';
 
 const IFRAME_MARK = '/iframe/';
 /** 이미 가로챈 프레임 표시 — `data-eniwanvm-held` */
 const HELD = 'eniwanvmHeld';
+
+const THEME_PALETTES = ['fog', 'sage', 'oat', 'dusty-rose', 'iris', 'deep-teal',
+    'rose-pine', 'catppuccin', 'solarized'];
+const LEGACY_PALETTES = Object.freeze({
+    plum: 'dusty-rose', teal: 'deep-teal', stone: 'oat', cloud: 'fog',
+    blue: 'fog', clay: 'iris', cyan: 'deep-teal', indigo: 'iris',
+    ruby: 'dusty-rose', orange: 'oat',
+});
+
 
 const DEFAULTS = {
     enabled: true,
@@ -34,6 +45,9 @@ const DEFAULTS = {
     touchMode: 'auto',
     renderMode: 'auto',
     renderQuality: 'auto',
+    theme: 'plum',
+    themeMode: null,
+    themePalette: null,
     tessMode: 'auto',
     dutMode: 'auto',
     dororongMode: false,
@@ -43,20 +57,33 @@ const DEFAULTS = {
     volume: 100,
 };
 
+/** Signed UI speed: -N is N times slower; zero is normal speed. */
+function normalizeTurboSetting(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n === 0) return 1;
+    return Math.sign(n) * Math.max(1, Math.min(16, Math.abs(n)));
+}
 function sanitizeSettings(raw) {
     const source = raw && typeof raw === 'object' ? raw : {};
     const compute = Math.max(0, Math.min(5, Math.round(Number(source.computeLevel) || 0)));
     const pick = (value, allowed, fallback) => allowed.includes(value) ? value : fallback;
+    const legacy = typeof source.theme === 'string' ? source.theme : '';
+    const legacyKey = legacy === 'navy' ? 'cloud' : legacy.replace(/-dark$/, '');
+    const mappedLegacy = LEGACY_PALETTES[legacyKey] ?? legacyKey;
+    const legacyPalette = THEME_PALETTES.includes(mappedLegacy) ? mappedLegacy : 'fog';
+    const legacyDark = THEME_PALETTES.includes(mappedLegacy) && (legacy === 'navy' || legacy.endsWith('-dark'));
     return {
         enabled: source.enabled !== false,
         computeLevel: compute,
-        turbo: Math.max(1, Math.min(16, Number(source.turbo) || 1)),
+        turbo: normalizeTurboSetting(source.turbo),
         force: source.force === true,
         boostMode: source.boostMode === true,
         deviceType: pick(source.deviceType, ['auto', 'desktop', 'tablet', 'mobile'], 'auto'),
         touchMode: pick(source.touchMode, ['auto', 'on', 'off'], 'auto'),
         renderMode: pick(source.renderMode, ['auto', '60', '120', 'max'], 'auto'),
         renderQuality: pick(source.renderQuality, ['auto', '1', '0.75', '0.5'], 'auto'),
+        themeMode: pick(source.themeMode, ['light', 'dark'], legacyDark ? 'dark' : 'light'),
+        themePalette: pick(LEGACY_PALETTES[source.themePalette] ?? source.themePalette, THEME_PALETTES, legacyPalette),
         tessMode: pick(source.tessMode, ['auto', 'on', 'off'], 'auto'),
         dutMode: pick(source.dutMode === true ? 'on' : source.dutMode === false ? 'off' : source.dutMode, ['auto', 'on', 'off'], 'auto'),
         dororongMode: source.dororongMode === true,
@@ -75,6 +102,7 @@ let localEntUrl = '';
 let localEntMeta = null;
 let pageModuleReady = false;
 let sentLocalEntUrl = '';
+const changedSettings = new Set();
 
 function postLocalEnt(force = false) {
     if (!pageModuleReady || !localEntMeta) return;
@@ -104,6 +132,137 @@ document.addEventListener('change', (event) => {
  *         positioned: boolean, released: boolean}[]}
  */
 const held = [];
+const INERT_DOCUMENT = '<!doctype html><html data-dorongi-inert="1"><head><meta charset="utf-8"></head><body></body></html>';
+const MAX_CAPTURE_NAVIGATIONS = 3;
+
+// A button in a particular player switches that project, not the global
+// preference. Otherwise its storage echo re-enters applyAll during mounting.
+function enabledFor(item) {
+    return item.localEnabled ?? enabled;
+}
+
+function rememberNativeFrame(item) {
+    const { frame } = item;
+    item.nativeSrcdoc = frame.getAttribute('srcdoc');
+    item.nativeVisibility = frame.style.getPropertyValue('visibility');
+    item.nativeVisibilityPriority = frame.style.getPropertyPriority('visibility');
+    item.nativeComputedVisibility = getComputedStyle(frame).visibility;
+}
+
+// Cooperate with a runner already attached to THIS project, without changing
+// its extension preferences. A scan disposes only disconnected peer players;
+// unlike its unmount command it does not stop other projects on the page.
+function parkPeerPlayers(item) {
+    if (!item.ownsPlayer) return;
+    let changed = false;
+    for (const host of [...(item.frame.parentElement?.children || [])]) {
+        if (host.dataset?.tessvmProject !== item.id) continue;
+        // Only the most recent mount is needed for hand-back. Never retain
+        // an unbounded history of disposed canvases on repeated peer changes.
+        item.parkedPeers = [host];
+        host.remove();
+        changed = true;
+    }
+    if (changed) window.postMessage({ __tessvm: 'scan' }, location.origin);
+}
+
+function restorePeerPlayers(item) {
+    const peers = item.parkedPeers || [];
+    item.parkedPeers = [];
+    if (!item.frame.isConnected) return false;
+    const current = [...(item.frame.parentElement?.children || [])]
+        .some(host => host.dataset?.tessvmProject === item.id);
+    if (!peers.length) return current;
+    if (!current) item.frame.after(peers.at(-1));
+    window.postMessage({ __tessvm: 'scan' }, location.origin);
+    return true;
+}
+
+function enableItem(item) {
+    if ((!item.released && item.host?.dataset.eniwanvmState !== 'error') || !item.frame.isConnected) return;
+    if (item.host?.dataset.eniwanvmState === 'error') { item.host.remove(); item.host = null; }
+    if (item.frame.getAttribute('srcdoc') !== INERT_DOCUMENT) rememberNativeFrame(item);
+    item.frame.parentElement?.querySelector('.ev-badge')?.remove();
+    item.fallbackReason = '';
+    delete item.frame.dataset.eniwanvmReason;
+    item.localEnabled = true;
+    item.explicitSwitch = true;
+    item.captureNavigations = 0;
+    item.capturedFrame = null;
+    item.released = false;
+    mount(item);
+}
+
+function ensureSwitchStyles() {
+    if (document.getElementById?.('ev-switch-layout')) return;
+    const link = document.createElement('link');
+    link.rel = 'stylesheet'; link.href = api.runtime.getURL('controls.css');
+    const style = document.createElement('style'); style.id = 'ev-switch-layout';
+    style.textContent = '.ev-native-row{display:flex;justify-content:flex-end;position:relative;box-sizing:border-box;width:100%;padding:6px 8px;min-height:42px;background:transparent}.ev-native-row[hidden]{display:none!important}.ev-switch-error{position:absolute;inset:0;box-sizing:border-box;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:12px;padding:24px;background:#fff;color:#344052;font:14px/1.5 sans-serif}.ev-switch-error p{max-width:100%;overflow-wrap:anywhere;margin:0}.ev-switch-actions{display:flex;gap:8px}';
+    (document.head || document.documentElement).append(link, style);
+}
+
+function syncNativeRow(item) {
+    if (!item.frame.isConnected) { item.nativeRow?.remove(); return; }
+    const wrapper = item.frame.parentElement;
+    if (!wrapper?.parentElement) return;
+    if (!item.nativeRow) {
+        ensureSwitchStyles();
+        const row = document.createElement('div'); row.className = 'ev-native-row';
+        row.dataset.eniwanvmEngineFor = item.id;
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'ev-engine-control ev-control-light';
+        button.setAttribute('role', 'switch'); button.setAttribute('aria-checked', 'false');
+        button.setAttribute('aria-label', 'Dorongi 고속 실행기로 전환');
+        button.dataset.eniwanvmBuild = CONTENT_BUILD;
+        const label = document.createElement('span'); label.className = 'ev-control-label'; label.textContent = 'Entry';
+        const track = document.createElement('span'); track.className = 'ev-control-track'; track.setAttribute('aria-hidden', 'true');
+        button.append(label, track);
+        button.onclick = event => {
+            event.preventDefault(); event.stopPropagation();
+            if (item.released || item.host?.dataset.eniwanvmState === 'error') enableItem(item);
+            else {
+                item.localEnabled = false; item.explicitSwitch = false;
+                releaseItem(item);
+                post({ __eniwanvm:'scan' });
+            }
+        };
+        row.append(button); item.nativeRow = row;
+        item.engineButton = button; item.engineLabel = label;
+    }
+    const active = !item.released && item.frame.dataset.eniwanvmSwitch === 'dorongi';
+    const engineName = active ? 'Dorongi' : 'Entry';
+    if (item.engineLabel.textContent !== engineName) item.engineLabel.textContent = engineName;
+    item.engineButton.setAttribute('aria-checked',String(active));
+    item.engineButton.setAttribute('aria-label',active ? '엔트리 원본 실행기로 전환' : 'Dorongi 고속 실행기로 전환');
+    if (!item.nativeRow.isConnected || wrapper.nextElementSibling !== item.nativeRow) wrapper.after(item.nativeRow);
+}
+
+function showSwitchFailure(item, reason) {
+    cancelPendingMount(item);
+    item.fallbackReason = String(reason || '실행기를 시작하지 못했습니다').slice(0, 200);
+    item.frame.dataset.eniwanvmReason = item.fallbackReason;
+    item.frame.dataset.eniwanvmSwitch = 'error';
+    item.frame.style.visibility = 'hidden';
+    ensureSwitchStyles();
+    if (!item.host) {
+        item.host = document.createElement('div'); item.host.className = 'ev-host';
+        item.host.dataset.eniwanvmProject = item.id;
+        const parent = item.frame.parentElement;
+        if (parent && getComputedStyle(parent).position === 'static') { parent.style.position = 'relative'; item.positioned = true; }
+        item.frame.after(item.host);
+    }
+    item.host.dataset.eniwanvmState = 'error';
+    const card = document.createElement('section'); card.className = 'ev-switch-error';
+    const title = document.createElement('strong'); title.textContent = 'Dorongi로 전환하지 못했습니다';
+    const text = document.createElement('p'); text.textContent = item.fallbackReason;
+    const actions = document.createElement('div'); actions.className = 'ev-switch-actions';
+    const original = document.createElement('button'); original.type = 'button'; original.textContent = '원본으로 실행'; original.className = 'ev-engine-control ev-control-light';
+    original.onclick = () => { item.explicitSwitch = false; releaseItem(item); post({ __eniwanvm: 'scan' }); };
+    actions.append(original); card.append(title, text, actions);
+    item.host.replaceChildren(card);
+    // Do not remove srcdoc or reload Entry behind an explicit switch failure.
+}
 
 function idOf(src) {
     return /\/iframe\/([^/?#]+)/.exec(src)?.[1] ?? null;
@@ -131,10 +290,16 @@ function inject() {
     // 실행기가 끝내 안 오면 빈 박스만 남는다. 그럴 땐 원본으로 돌려주는 게 맞다 —
     // 확장이 깨진 것 때문에 작품을 못 보게 만들 이유가 없다.
     script.onerror = () => {
-        for (const item of held) releaseItem(item, '실행기를 불러오지 못했습니다');
+        injected = false;
+        pageModuleReady = false;
+        for (const item of held) {
+            if (item.explicitSwitch && inertDocumentReady(item.frame)) showSwitchFailure(item, '실행기 모듈을 불러오지 못했습니다');
+            else releaseItem(item, '실행기를 불러오지 못했습니다');
+        }
     };
     script.onload = () => {
         pageModuleReady = true;
+        post({ __eniwanvm: 'settings', settings });
         postLocalEnt(true);
     };
     parent.append(style, script);
@@ -142,16 +307,102 @@ function inject() {
 
 // ── 가로채기 / 되돌리기 ───────────────────────────────────────────────────
 
+function readNativeCover(frame) {
+    try {
+        const doc = frame.contentDocument;
+        const curtain = doc?.querySelector('.entryRunButtonBigMinimizeCurtain');
+        const wrapper = doc?.querySelector('#entryCanvasWrapper');
+        const image = curtain?.querySelector(':scope > img') ?? wrapper?.querySelector(':scope > img');
+        const coverRect = (curtain ?? wrapper)?.getBoundingClientRect();
+        const imageRect = image?.getBoundingClientRect();
+        const stageImage = coverRect?.width > 0 && imageRect?.width >= coverRect.width / 2
+            && imageRect.height >= coverRect.height / 2;
+        const sources = [stageImage ? (image.currentSrc || image.src) : null];
+        for (const element of [curtain, wrapper]) {
+            const background = element && doc.defaultView.getComputedStyle(element).backgroundImage;
+            sources.push(/^url\(["']?(.*?)["']?\)$/.exec(background || '')?.[1]);
+        }
+        for (const source of sources) {
+            if (!source) continue;
+            const url = new URL(source, doc.baseURI);
+            if (/^https?:$/.test(url.protocol) && url.origin === location.origin
+                && !/\/img\/defaultOgImage\.png$/i.test(url.pathname)) return url.href;
+        }
+    } catch { /* The original document can already be unloaded or inaccessible. */ }
+    return '';
+}
+
 function capture(item) {
+    item.ownsPlayer = true;
+    parkPeerPlayers(item);
+    const alreadyCaptured = item.frame.getAttribute('srcdoc') === INERT_DOCUMENT;
+    if (!alreadyCaptured) item.nativeCover = readNativeCover(item.frame);
     item.frame.style.visibility = 'hidden';
-    if (item.frame.getAttribute('src') !== 'about:blank') {
-        item.frame.setAttribute('src', 'about:blank');
+    if (alreadyCaptured) return true;
+    // Host owns src. Use srcdoc once rather than navigating against its writes.
+    // A competing srcdoc owner must end the switch, not start another loop.
+    if (item.capturedFrame === item.frame || (item.captureNavigations || 0) >= MAX_CAPTURE_NAVIGATIONS) {
+        releaseItem(item, '원본 iframe의 문서 변경이 반복되어 전환을 중단했습니다');
+        if (injected) post({ __eniwanvm: 'scan' });
+        return false;
     }
+    item.capturedFrame = item.frame;
+    item.captureNavigations = (item.captureNavigations || 0) + 1;
+    item.frame.setAttribute('srcdoc', INERT_DOCUMENT);
+    return true;
+}
+
+function inertDocumentReady(frame) {
+    try {
+        return frame.getAttribute('srcdoc') === INERT_DOCUMENT
+            && frame.contentDocument?.URL === 'about:srcdoc'
+            && frame.contentDocument.readyState === 'complete'
+            && frame.contentDocument.documentElement?.getAttribute('data-dorongi-inert') === '1';
+    } catch { return false; }
+}
+
+function cancelPendingMount(item) {
+    item.pendingMount?.cancel();
+}
+
+// Document replacement is asynchronous. A warm Entry iframe can still
+// own its engine, textures and event loop when a scan message is delivered.
+// Do not allocate another runtime until the inert srcdoc has committed.
+function waitForInertDocument(item) {
+    if (item.pendingMount) return;
+    const frame = item.frame;
+    let timer;
+    const pending = {
+        cancel() {
+            frame.removeEventListener('load', onLoad);
+            clearTimeout(timer);
+            if (item.pendingMount === pending) item.pendingMount = null;
+        },
+    };
+    const onLoad = () => {
+        if (item.pendingMount !== pending || !inertDocumentReady(frame)) return;
+        pending.cancel();
+        if (!item.released && item.frame === frame && frame.isConnected && enabledFor(item)) mount(item);
+    };
+    item.pendingMount = pending;
+    frame.dataset.eniwanvmSwitch = 'unloading-entry';
+    frame.addEventListener('load', onLoad);
+    timer = setTimeout(() => {
+        if (item.pendingMount !== pending) return;
+        pending.cancel();
+        if (!frame.isConnected || item.frame !== frame) return;
+        releaseItem(item, '원본 실행기 종료를 확인하지 못해 전환을 취소했습니다');
+    }, 8000);
+    if (!capture(item)) return;
+    onLoad();
 }
 
 function mount(item) {
     if (item.released || !item.frame.isConnected) return;
-    capture(item);
+    if (!inertDocumentReady(item.frame)) { waitForInertDocument(item); return; }
+    cancelPendingMount(item);
+    if (!capture(item)) return;
+    item.frame.dataset.eniwanvmSwitch = 'dorongi';
 
     // 자리는 **한 번만 만든다.** 다시 그릴 때마다 새로 만들면 그 안의 실행기도 새로
     // 올라가고, 작품을 처음부터 다시 불러오게 된다.
@@ -162,14 +413,24 @@ function mount(item) {
         const group = new URLSearchParams(location.search).get('groupId');
         if (group) item.host.dataset.eniwanvmGroup = group;
     }
+    if (item.nativeCover) item.host.dataset.eniwanvmNativeCover = item.nativeCover;
+    else delete item.host.dataset.eniwanvmNativeCover;
     item.host.dataset.eniwanvmSettings = JSON.stringify(settings);
+    if (item.host.dataset.eniwanvmState !== 'error') item.host.dataset.eniwanvmState = 'dorongi';
 
     const parent = item.frame.parentElement;
+    if (item.layoutParent && item.layoutParent !== parent) delete item.layoutParent.dataset.eniwanvmLayout;
+    if (parent && ['static', 'relative'].includes(getComputedStyle(parent).position)) {
+        parent.dataset.eniwanvmLayout = 'relative';
+        item.layoutParent = parent;
+    }
     if (parent && getComputedStyle(parent).position === 'static') {
         parent.style.position = 'relative';
         item.positioned = true;
     }
     if (item.frame.nextElementSibling !== item.host) item.frame.after(item.host);
+
+    syncNativeRow(item);
 
     inject();
     postLocalEnt();
@@ -177,84 +438,97 @@ function mount(item) {
 }
 
 /**
- * 비웠던 프레임에 원래 주소를 돌려준다 — 엔트리 원본이 여기서부터 평소대로 실행된다.
- * `reason`이 있으면 무대 위에 작은 띠로 왜 돌아갔는지 남긴다(조용히 바뀌면
- * 사용자는 확장이 꺼진 줄 안다).
+ * 페이지 소유 src는 그대로 두고 srcdoc override만 해제하여 원본으로 복귀한다.
+ * 복귀 이유는 진단 상태에만 남긴다. 원본 화면 위에 중복 알림을 만들지 않는다.
  */
 function releaseItem(item, reason = '') {
+    const changed = !item.released;
+    item.released = true;
+    if (reason || changed || !item.fallbackReason) {
+        item.fallbackReason = String(reason || '확장 설정에 따라 원본으로 실행합니다').slice(0, 200);
+    }
+    item.frame.dataset.eniwanvmReason = item.fallbackReason;
+    item.frame.parentElement?.querySelector('.ev-badge')?.remove();
+    cancelPendingMount(item);
+    item.frame.dataset.eniwanvmSwitch = 'native';
+    if (item.host) item.host.dataset.eniwanvmState = 'native';
     item.host?.remove();
     item.host = null;
+    if (item.layoutParent) {
+        delete item.layoutParent.dataset.eniwanvmLayout;
+        item.layoutParent = null;
+    }
+    // Disabling Dorongi hands back a previously active peer. Selecting Entry
+    // within Dorongi keeps a single runner selected for this project.
+    const handBack = enabledFor(item) === false && item.localEnabled == null;
+    if (handBack) item.ownsPlayer = false;
+    const peerRestored = handBack && restorePeerPlayers(item);
     if (item.positioned) {
         item.frame.parentElement?.style.removeProperty('position');
         item.positioned = false;
     }
-    item.frame.style.removeProperty('visibility');
-    if (item.frame.getAttribute('src') !== item.src) {
+    // Selecting the native player must expose it. A cached hidden value can
+    // belong to an earlier takeover (including another extension), rather
+    // than Entry's intended presentation. Do this once on release, never in
+    // a style observer that would fight another runner.
+    if (peerRestored) {
+        item.frame.style.visibility = 'hidden';
+    } else if (item.nativeVisibility === 'hidden' || item.frame.style.getPropertyValue('visibility') === 'hidden') {
+        item.frame.style.setProperty('visibility', 'visible', item.nativeVisibilityPriority || '');
+    } else if (item.nativeVisibility) {
+        item.frame.style.setProperty('visibility', item.nativeVisibility, item.nativeVisibilityPriority || '');
+    } else if (item.nativeComputedVisibility === 'visible') {
+        item.frame.style.visibility = 'visible';
+    } else {
+        item.frame.style.removeProperty('visibility');
+    }
+    if (item.frame.getAttribute('srcdoc') === INERT_DOCUMENT) {
+        if (item.nativeSrcdoc == null) item.frame.removeAttribute('srcdoc');
+        else if (item.nativeSrcdoc !== INERT_DOCUMENT) item.frame.setAttribute('srcdoc', item.nativeSrcdoc);
+    }
+    // TessVM may have changed src to about:blank while our srcdoc was active.
+    // Restore a known original URL once; never compete against normal src writes.
+    if (!peerRestored && item.frame.dataset.tessvmHeld
+        && item.frame.getAttribute('src') === 'about:blank' && idOf(item.src) === item.id) {
         item.frame.setAttribute('src', item.src);
     }
-    if (reason) showBadge(item, reason);
-}
-
-/** 원본으로 돌아간 이유를 알리는 띠. 되돌리기 버튼이 함께 붙는다. */
-function showBadge(item, reason) {
-    const parent = item.frame.parentElement;
-    if (!parent) return;
-    parent.querySelector('.ev-badge')?.remove();
-
-    const badge = document.createElement('div');
-    badge.className = 'ev-badge';
-
-    const text = document.createElement('span');
-    text.className = 'ev-badge-text';
-    text.textContent = reason;
-    badge.appendChild(text);
-
-    const retry = document.createElement('button');
-    retry.type = 'button';
-    retry.className = 'ev-badge-retry';
-    retry.textContent = 'Dorongi로 강행';
-    retry.title = '미지원 블록을 무시하고 실행합니다. 작품이 틀리게 돌 수 있습니다.';
-    retry.onclick = () => {
-        badge.remove();
-        settings.force = true;
-        item.released = false;
-        mount(item);
-    };
-    badge.appendChild(retry);
-
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.className = 'ev-badge-close';
-    close.setAttribute('aria-label', '닫기');
-    close.textContent = '×';
-    close.onclick = () => badge.remove();
-    badge.appendChild(close);
-
-    if (getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
-    parent.appendChild(badge);
+    item.capturedFrame = null;
+    syncNativeRow(item);
 }
 
 function applyAll() {
+    if (/^\/ws(?:\/|$)/.test(location.pathname)) inject();
     for (let i = held.length - 1; i >= 0; i -= 1) {
         const item = held[i];
         // 프레임이 잠깐 떨어져 있어도 자리가 살아 있으면 작품은 돌고 있는 중이다.
         // 둘 다 없을 때만 잊는다.
         if (!item.frame.isConnected && !item.host?.isConnected) {
+            cancelPendingMount(item);
             held.splice(i, 1);
             continue;
         }
-        if (enabled && !item.released) mount(item);
-        else if (!enabled) releaseItem(item);
+        if (enabledFor(item) && !item.released) mount(item);
+        else if (enabledFor(item) === false) releaseItem(item);
     }
 }
 
 /**
  * 프레임이 나타나는 즉시 가로챈다. 설정이 아직 안 왔어도 비우는 것은 똑같이 한다 —
- * 엔트리를 받기 시작한 프레임은 되돌릴 수 없고, 주소를 다시 넣는 비용은 0이다.
+ * src는 페이지 소유로 유지하고, 설정 확정 전까지 inert srcdoc로 문서를 비운다.
  */
 function hold(frame) {
     if (frame.dataset[HELD]) return;
-    const src = frame.getAttribute('src') ?? '';
+    let src = frame.getAttribute('src') ?? '';
+    // A peer can win document_start. Recover only an identifiable same-project
+    // frame; a marker alone is not evidence that its runner is active.
+    if (src === 'about:blank' && frame.dataset.tessvmHeld) {
+        const peer = [...(frame.parentElement?.children || [])].find(host => host.dataset?.tessvmProject);
+        const pageId = /^\/project\/([^/?#]+)/.exec(location.pathname || '')?.[1];
+        const known = held.find(h => h.frame === frame)?.src;
+        const id = peer?.dataset.tessvmProject || pageId;
+        if (known) src = known;
+        else if (id && /^[a-zA-Z0-9_-]+$/.test(id)) src = `/iframe/${id}`;
+    }
     if (!src.includes(IFRAME_MARK)) return;
     const id = idOf(src);
     if (!id) return;
@@ -266,19 +540,23 @@ function hold(frame) {
     // 새로 올라가서 작품을 처음부터 다시 불러온다.
     const item = held.find((h) => h.id === id) ?? null;
     if (item) {
+        cancelPendingMount(item);
         item.frame = frame;
         item.src = src;
+        item.nativeSrcdoc = frame.getAttribute('srcdoc');
     } else {
-        held.push({ frame, src, id, host: null, positioned: false, released: false });
+        held.push({ frame, src, id, nativeSrcdoc: frame.getAttribute('srcdoc'), host: null, positioned: false, released: false });
     }
     const target = item ?? held[held.length - 1];
+    rememberNativeFrame(target);
 
-    if (enabled === null) capture(target);
-    else if (enabled && !target.released) mount(target);
-    else if (!enabled) releaseItem(target);
+    if (enabledFor(target) === null) capture(target);
+    else if (enabledFor(target) && !target.released) mount(target);
+    else if (enabledFor(target) === false) releaseItem(target);
 }
 
 function sweep(node) {
+    if (enabled !== null && /^\/ws(?:\/|$)/.test(location.pathname)) inject();
     if (node instanceof HTMLIFrameElement) {
         hold(node);
         return;
@@ -298,10 +576,9 @@ const observer = new MutationObserver((records) => {
             const item = held.find((h) => h.frame === frame);
             if (!item) {
                 hold(frame);
-            } else if (enabled && !item.released) {
-                // 페이지가 주소를 다시 넣었다. 그대로 두면 엔트리 런타임이 숨은
-                // 프레임에서 같이 돌기 시작한다(소리까지 난다). 다시 비운다.
-                // `capture`는 이미 about:blank면 아무것도 안 해서 되돌이표가 안 생긴다.
+            } else if (enabledFor(item) && !item.released) {
+                // src updates do not navigate while our srcdoc owns the document.
+                // If srcdoc ownership changes, capture ends the switch instead.
                 capture(item);
             }
             continue;
@@ -312,41 +589,72 @@ const observer = new MutationObserver((records) => {
         for (const node of record.removedNodes) {
             if (!(node instanceof HTMLElement)) continue;
             for (const item of held) {
-                if (!item.host || item.released || !enabled) continue;
+                if (!item.host || item.released || !enabledFor(item)) continue;
                 if (item.host === node || node.contains(item.host)) mount(item);
             }
         }
     }
+    // React may remove a player without changing the URL. The page world's
+    // route watcher cannot detect that: release the VM and references here.
+    // Check connectivity after the entire batch so reparenting is harmless.
+    let removedPlayer = false;
+    for (let i = held.length - 1; i >= 0; i--) {
+        const item = held[i];
+        parkPeerPlayers(item);
+        if (item.ownsPlayer && item.released && item.frame.getAttribute('src') === 'about:blank'
+            && item.frame.dataset.tessvmHeld) releaseItem(item);
+        if (item.frame.isConnected || item.host?.isConnected) continue;
+        item.nativeRow?.remove();
+        cancelPendingMount(item);
+        if (item.layoutParent) delete item.layoutParent.dataset.eniwanvmLayout;
+        delete item.frame.dataset[HELD];
+        held.splice(i, 1);
+        removedPlayer = true;
+    }
+    for (const item of held) syncNativeRow(item);
+    if (removedPlayer && injected) post({ __eniwanvm: 'scan' });
 });
 observer.observe(document.documentElement, {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ['src'],
+    attributeFilter: ['src', 'srcdoc'],
 });
 sweep(document.documentElement);
 
 // ── 설정 ─────────────────────────────────────────────────────────────────
 
 void api.storage.local.get(DEFAULTS).then((stored) => {
-    settings = sanitizeSettings(stored);
+    const merged = {...stored};
+    // A storage change may arrive before the initial read. Preserve only the
+    // newer keys, while still initializing all untouched preferences.
+    for (const key of changedSettings) merged[key] = key === 'enabled' ? enabled : settings[key];
+    settings = sanitizeSettings(merged);
     enabled = settings.enabled;
     applyAll();
+}).catch(() => {
+    enabled = false;
+    for (const item of held) releaseItem(item, '확장 설정을 읽지 못해 원본으로 실행합니다');
 });
 
 api.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    for (const key of Object.keys(changes)) changedSettings.add(key);
 
     if ('computeLevel' in changes) settings.computeLevel = Math.max(0,
                 Math.min(5, Math.round(Number(changes.computeLevel.newValue) || 0)));
-    if ('turbo' in changes) settings.turbo = Math.max(1,
-        Math.min(16, Number(changes.turbo.newValue) || DEFAULTS.turbo));
+    if ('turbo' in changes) settings.turbo = normalizeTurboSetting(changes.turbo.newValue);
     if ('force' in changes) settings.force = changes.force.newValue === true;
     if ('boostMode' in changes) settings.boostMode = changes.boostMode.newValue === true;
     if ('deviceType' in changes) settings.deviceType = sanitizeSettings({ deviceType: changes.deviceType.newValue }).deviceType;
     if ('touchMode' in changes) settings.touchMode = sanitizeSettings({ touchMode: changes.touchMode.newValue }).touchMode;
     if ('renderMode' in changes) settings.renderMode = sanitizeSettings({ renderMode: changes.renderMode.newValue }).renderMode;
     if ('renderQuality' in changes) settings.renderQuality = sanitizeSettings({ renderQuality: changes.renderQuality.newValue }).renderQuality;
+    const appearanceChanges = ['themeMode', 'themePalette'].filter(key =>
+        key in changes && changes[key].oldValue !== changes[key].newValue);
+    for (const key of appearanceChanges) {
+        settings[key] = sanitizeSettings({ ...settings, [key]: changes[key].newValue })[key];
+    }
     if ('tessMode' in changes) settings.tessMode = sanitizeSettings({ tessMode: changes.tessMode.newValue }).tessMode;
     if ('dutMode' in changes) settings.dutMode = sanitizeSettings({ dutMode: changes.dutMode.newValue }).dutMode;
     if ('dororongMode' in changes) settings.dororongMode = changes.dororongMode.newValue === true;
@@ -355,16 +663,25 @@ api.storage.onChanged.addListener((changes, area) => {
     if ('diagnostics' in changes) settings.diagnostics = changes.diagnostics.newValue === true;
     if ('volume' in changes) settings.volume = Math.max(0,
         Math.min(100, Math.round(Number(changes.volume.newValue ?? 100))));
+    // Sync appearance only for storage events that actually changed it.
+    const { themeMode, themePalette, ...update } = settings;
+    for (const key of appearanceChanges) update[key] = settings[key];
     // Keep remount snapshots in step with the stored settings too.
     for (const item of held) if (item.host) item.host.dataset.eniwanvmSettings = JSON.stringify(settings);
     // 속도 설정은 돌고 있는 작품에 그대로 먹인다 — 다시 불러올 필요가 없다.
-    post({ __eniwanvm: 'settings', settings });
+    post({ __eniwanvm: 'settings', settings: update });
+    if ('dorongiReleaseRead' in changes) post({ __eniwanvm:'release-state', version:String(changes.dorongiReleaseRead.newValue || '') });
 
     if ('enabled' in changes) {
         enabled = changes.enabled.newValue !== false;
+        settings.enabled = enabled;
+        // Only an explicit global preference change overrides local choices.
+        for (const item of held) delete item.localEnabled;
         if (!enabled) post({ __eniwanvm: 'unmount' });
         // 껐다 켠 작품은 "원본으로 보내기"를 눌렀던 것까지 함께 잊는다.
-        if (enabled) for (const item of held) item.released = false;
+        if (enabled) for (const item of held) {
+            item.released = false; item.captureNavigations = 0; item.capturedFrame = null;
+        }
         applyAll();
     }
 });
@@ -372,27 +689,76 @@ api.storage.onChanged.addListener((changes, area) => {
 // ── 페이지 ↔ 확장 ────────────────────────────────────────────────────────
 
 window.addEventListener('message', (event) => {
+    if (event.origin !== location.origin) return;
+    const data = event.data;
+    if (event.source === window && data?.__tessvm === 'unmount') {
+        // Respect a peer's own stop/disable rather than reviving a stale host.
+        for (const item of held) item.parkedPeers = [];
+        return;
+    }
+    if (!data || typeof data !== 'object' || typeof data.__eniwanvm !== 'string') return;
+
+    // 원본 엔트리 iframe(`/iframe/*`) 하단 바의 Dorongi 토글에서 올라온 전환 요청.
+    // 반드시 우리가 관리 중인 작품 iframe의 contentWindow에서 온 메시지만 허용한다.
+    if (data.__eniwanvm === 'enable-dorongi' || data.__eniwanvm === 'native-toolbar-ready') {
+        const item = held.find((h) => h.frame?.contentWindow === event.source)
+            || (typeof data.id === 'string' ? held.find((h) => h.id === data.id && h.frame?.contentWindow === event.source) : null);
+        if (!item) return;
+        if (typeof data.id !== 'string' || data.id !== item.id
+            || (!item.released && item.host?.dataset.eniwanvmState !== 'error')) return;
+        if (data.__eniwanvm === 'native-toolbar-ready') syncNativeRow(item);
+        else enableItem(item);
+        return;
+    }
+
     // 이 창 + 같은 출처만. 작품 페이지가 띄우는 iframe(`/iframe/*`)이나 다른 창에서
     // 올라오는 메시지는 여기서 끝난다.
-    if (event.source !== window || event.origin !== location.origin) return;
-    const data = event.data;
-    if (!data || typeof data !== 'object' || typeof data.__eniwanvm !== 'string') return;
+    if (event.source !== window) return;
+
+    if (data.__eniwanvm === 'release-read' && /^\d+(?:\.\d+){1,3}$/.test(String(data.version))) {
+        void api.runtime.sendMessage({__eniwanvm:'release-read',version:String(data.version)}).catch(()=>{});
+    }
+
+    if (data.__eniwanvm === 'diagnostic') {
+        if (data.build !== CONTENT_BUILD || typeof data.phase !== 'string' || data.phase.length > 40
+            || typeof data.report !== 'string' || data.report.length > 4096) return;
+        try {
+            void api.runtime.sendMessage({ __eniwanvm: 'diagnostic',
+                build: CONTENT_BUILD, phase: data.phase, report: data.report }).catch(() => {});
+        } catch { /* Extension reloaded while an old tab is still open. */ }
+        return;
+    }
 
     // 페이지 쪽이 "이 작품은 못 옮긴다"고 판단했다 → 원본으로 돌려준다.
     if (data.__eniwanvm === 'fallback') {
         const item = held.find((h) => h.id === data.id);
         if (!item) return;
+        if (data.requested !== true && item.explicitSwitch && item.frame.getAttribute('srcdoc') === INERT_DOCUMENT) {
+            showSwitchFailure(item, data.reason);
+            return;
+        }
+        item.explicitSwitch = false;
         item.released = true;
+        item.fallbackReason = String(data.reason || '');
         // 이유는 띠에 **글자로만** 들어가지만(innerHTML이 아니다), 길이는 자른다 —
         // 수 MB짜리 문구가 화면을 덮어 되돌리기 버튼을 밀어내면 그것도 사고다.
         releaseItem(item, String(data.reason || '엔트리 원본으로 실행합니다').slice(0, 200));
     }
     if (data.__eniwanvm === 'settings-save') {
+        for (const key of Object.keys(data.settings || {})) {
+            if (key !== 'enabled' && Object.hasOwn(DEFAULTS, key)) changedSettings.add(key);
+        }
         const next = sanitizeSettings({ ...settings, ...data.settings, enabled });
         settings = next;
         // Update the remount snapshot immediately, not only after storage's echo.
         for (const item of held) if (item.host) item.host.dataset.eniwanvmSettings = JSON.stringify(next);
-        void api.storage.local.set(next);
+        // Page-local runner selection is independent of the global power
+        // switch. Echoing enabled here cancels localEnabled on storage change.
+        const projectSettings = {};
+        for (const key of Object.keys(data.settings || {})) {
+            if (key !== 'enabled' && Object.hasOwn(next, key)) projectSettings[key] = next[key];
+        }
+        void api.storage.local.set(projectSettings);
     }
     if (data.__eniwanvm === 'version-check-ask' && typeof data.id === 'string') {
         void (async () => {
@@ -447,6 +813,21 @@ api.runtime.onMessage?.addListener((message, sender, sendResponse) => {
     // 우리 확장이 보낸 것만 받는다. 다른 확장이나 웹페이지가
     // `chrome.runtime.sendMessage(<우리 id>, …)`로 말을 걸 수 있다.
     if (sender?.id !== api.runtime.id) return false;
+    if (message?.__eniwanvm === 'identity') {
+        let toggleBuild = '';
+        try {
+            toggleBuild = held.find(item => item.released)?.nativeRow?.children[0]?.dataset.eniwanvmBuild || '';
+        } catch { /* Native iframe may be navigating. */ }
+        sendResponse({
+            version: CONTENT_VERSION,
+            build: CONTENT_BUILD,
+            playerBuild: document.querySelector?.('.ev-player')?.dataset.eniwanvmBuild || '',
+            toggleBuild,
+            phase: held[0]?.frame.dataset.eniwanvmSwitch || 'native',
+            fallbackReason: held[0]?.fallbackReason || '',
+        });
+        return false;
+    }
     if (message?.__eniwanvm !== 'stats') return false;
 
     const id = `s${Date.now()}${Math.random()}`;

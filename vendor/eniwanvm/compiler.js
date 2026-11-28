@@ -16,7 +16,7 @@ import { numericIslandContracts, numericGlobalCertificates, samplingQuotaContrac
 
 import {
     INSTR_WORDS,
-    OP_HALT, OP_YIELD, YIELD_DUT_FINITE_LOOP, YIELD_PEN_SCAN, OP_JMP, OP_JZ, OP_JNZ, OP_CALL, OP_RET,
+    OP_HALT, OP_YIELD, YIELD_DUT_FINITE_LOOP, YIELD_PEN_SCAN, YIELD_TABLE_ASYNC, OP_JMP, OP_JZ, OP_JNZ, OP_CALL, OP_RET,
     OP_CONST, OP_CONSTSTR, OP_MOV, OP_LOADVAR, OP_STOREVAR, OP_ADDVAR, OP_LOADHOST,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_QUOT, OP_UNARY, OP_RAND, OP_CONCAT,
     OP_LT, OP_GT, OP_EQ, OP_NE, OP_LE, OP_GE, OP_AND, OP_OR, OP_NOT,
@@ -33,6 +33,7 @@ import {
     HOST_MOUSE_DX, HOST_MOUSE_DY, HOST_WHEEL, HOST_POINTER_LOCKED,
     HOST_DEPTH, HOST_DEPTH_TEST,
     HOST_IS_ENIWAN, HOST_IS_TESSVM, HOST_SCROLL_X, HOST_CLIPBOARD, HOST_CURSOR,
+    HOST_TESS_DELTA_X, HOST_TESS_DELTA_Y, HOST_TESS_SCROLL_X, HOST_TESS_SCROLL_Y,
     OP_SETENTX, OP_SETENTY, OP_MOVEDIR, OP_SETROT, OP_ADDROT, OP_SETDIR, OP_ADDDIR,
     OP_SETSIZE, OP_ADDSIZE, OP_SETVISIBLE, OP_SETEFFECT, OP_ADDEFFECT,
     OP_SETSHAPE, OP_NEXTSHAPE, OP_LOADENT,
@@ -51,14 +52,14 @@ import {
     OP_MOVEANGLE, OP_BOUNCE, OP_TURNTIME,
     OP_TABLECOEFF, OP_TABLELOOKUP, OP_OBJECTCLICKED, OP_POINTTO,
     OP_BGM, OP_STOPBGM, OP_BROADCASTWAIT, OP_NEIGHBORSCENE, OP_TABLEVISIBLE,
-    OP_BOOLSTR, OP_RUNTIMEFAULT, HOST_RESOURCES_READY,
+    OP_BOOLSTR, OP_RUNTIMEFAULT, OP_TABLESAVE, OP_CLUSTER, OP_EXTENSION_READ, HOST_RESOURCES_READY,
     OP_SUB_LL, OP_MUL_LL, OP_DIV_LL, OP_MOD_LL, OP_QUOT_LL,
     OP_LT_LL, OP_GT_LL, OP_LE_LL, OP_GE_LL, OP_LISTGET_L, OP_LISTSET_LL,
     DATE_YEAR, DATE_MONTH, DATE_DAY, DATE_HOUR, DATE_MINUTE, DATE_SECOND, DATE_DAY_OF_WEEK,
     TIMER_START, TIMER_STOP, TIMER_RESET,
     ZORDER_FRONT, ZORDER_FORWARD, ZORDER_BACKWARD, ZORDER_BACK,
     DIALOG_SPEAK, DIALOG_THINK, DIALOG_REMOVE,
-    HOST_ANSWER, HOST_GIVEN_FILE, HOST_GIVEN_FILE_NAME, HOST_ASK_STATUS, HOST_NICKNAME, HOST_BOOST_MODE, HOST_DEVICE_TYPE,
+    HOST_ANSWER, HOST_GIVEN_FILE, HOST_GIVEN_FILE_NAME, HOST_GIVEN_FILE_TYPE, HOST_ASK_STATUS, HOST_NICKNAME, HOST_BOOST_MODE, HOST_DEVICE_TYPE,
     HOST_TOUCH_SUPPORTED,
     SND_WAIT, SND_SECOND, SND_FROMTO,
     EF_COLOR, EF_BRIGHTNESS, EF_TRANSPARENCY,
@@ -67,6 +68,7 @@ import {
 } from './isa.js';
 import { compileStructuredFunction, isInlineNumericLeaf, compileNumericLeafKernel, isDutBlackHexProbe } from './structured-native.js';
 import { normalizeProject, stageOf } from './project.js';
+import { compactLengthLists } from './length-lists.js';
 
 /** 효과 드롭다운 값 → 효과 번호. 엔진의 `change_effect_amount` 분기와 같다. */
 const EFFECTS = {
@@ -105,11 +107,16 @@ const HOST_VARS = {
     'en@givenfile': HOST_GIVEN_FILE,
     'en@givenfilename': HOST_GIVEN_FILE_NAME,
     'en@askstatus': HOST_ASK_STATUS,
-    // ── 이 런타임인지 묻는 이름. **정본은 `IsEniwanVM`이다.**
-    //    엔트리에서 돌리면 아무도 건드리지 않는 0짜리 변수라, 작품은
-    //    `IsEniwanVM = 1`인지로 분기해 확장 기능을 쓸지 말지 스스로 고른다.
-    //    아래 두 이름(`is_Eniwan`/`EV_Eniwan`)은 이 이름을 정하기 전에 쓰인 작품을
-    //    그대로 받기 위해 남겨 둔 별칭이다 — 새로 쓸 때는 `IsEniwanVM`을 쓴다.
+    'd@-file': HOST_GIVEN_FILE,
+    'd@-fname': HOST_GIVEN_FILE_NAME,
+    'd@-ftype': HOST_GIVEN_FILE_TYPE,
+    'd@-fstatus': HOST_ASK_STATUS,
+    // Earlier spellings remain readable in existing works.
+    'd@-name': HOST_GIVEN_FILE_NAME,
+    'd@-type': HOST_GIVEN_FILE_TYPE,
+    'd@-status': HOST_ASK_STATUS,
+    '@dorongi': HOST_IS_ENIWAN,
+    // Aliases for existing projects.
     iseniwanvm: HOST_IS_ENIWAN,
     is_eniwan: HOST_IS_ENIWAN,
     ev_eniwan: HOST_IS_ENIWAN,
@@ -135,10 +142,10 @@ const HOST_VARS = {
      * `$TESSVM`은 호환 프로필을 켰을 때만 1이 되는 별도 슬롯이다. Dorongi가
      * 무조건 TessVM인 척하지 않으면서 이미 배포된 TessVM 작품을 그대로 받는다.
      */
-    $delta_x: HOST_MOUSE_DX,
-    $delta_y: HOST_MOUSE_DY,
-    $scroll_y: HOST_WHEEL,
-    $scroll_x: HOST_SCROLL_X,
+    $delta_x: HOST_TESS_DELTA_X,
+    $delta_y: HOST_TESS_DELTA_Y,
+    $scroll_y: HOST_TESS_SCROLL_Y,
+    $scroll_x: HOST_TESS_SCROLL_X,
     $mouse_lock: HOST_POINTER_LOCKED,
     $m_lock: HOST_POINTER_LOCKED,
     $clipboard: HOST_CLIPBOARD,
@@ -621,7 +628,8 @@ export class Compiler {
     constructor(project, options = {}) {
         // `.ent`의 script/content는 JSON 문자열이다. 입구에서 파싱하지 않으면
         // 스레드가 0개인 프로그램이 에러 없이 나온다 — 멱등이라 두 번 불러도 괜찮다.
-        this.project = normalizeProject(project);
+        const normalized = normalizeProject(project);
+        this.project = options.compactLengthLists === false ? normalized : compactLengthLists(normalized);
         this.resourceLoaderProbes = detectResourceLoaderProbes(this.project);
         this.inlineNumericLeaves = options.inlineNumericLeaves !== false;
         this.scalarNumericKernels = options.scalarNumericKernels !== false;
@@ -705,6 +713,8 @@ export class Compiler {
     _hostSlot(name) {
         let resolvedName = String(name ?? '').trim().toLowerCase();
         let slot = hostSlotOf(resolvedName);
+        const registered = this.vars[this.varIndex.get(String(name))];
+        if (registered?.ownerObject >= 0 && TESS_COMPAT_VARS.has(resolvedName)) return undefined;
         // 실제 Entry 블록은 표시 이름이 아니라 임의 variable id를 params에 넣는다.
         // 전역 변수 정의를 따라가 이름을 다시 확인해야 `$TESSVM` 같은 예약 변수가
         // 서버 작품에서도 동작한다. 오브젝트 변수는 TessVM 규격대로 제외한다.
@@ -1129,6 +1139,52 @@ export class Compiler {
                 em.emit(OP_LISTLEN, r, this.listSlot(p[1]));
                 return r;
             }
+            case 'get_cluster_centriod_count':
+            case 'get_cluster_centriod_value':
+            case 'get_cluster_centriod_index_1':
+            case 'get_cluster_centriod_index_2':
+            case 'get_cluster_centriod_index_3':
+            case 'get_cluster_centriod_index_4':
+            case 'get_cluster_centriod_index_5':
+            case 'get_cluster_centriod_index_6': {
+                if (!Array.isArray(this.project.learning?.result?.centroids)) this.note('cluster_model_missing');
+                const count = type.endsWith('_count') ? 0 : type.endsWith('_value') ? -1 : Number(type.at(-1));
+                const first = scope.next;
+                const argc = count < 0 ? 2 : count;
+                for (let i = 0; i < argc; i++) scope.alloc();
+                for (let i = 0; i < argc; i++) {
+                    const arg = this.expr(p[count < 0 ? i : i * 2 + 1], scope);
+                    em.emit(OP_MOV, first + i, arg);
+                }
+                const dst = scope.alloc();
+                em.emit(OP_CLUSTER, dst, first, count);
+                if (count > 0) em.emit(OP_YIELD, YIELD_TABLE_ASYNC);
+                return dst;
+            }
+            case 'count_disaster_alert':
+            case 'get_disaster_alert':
+            case 'check_disaster_alert':
+            case 'get_cur_weather':
+            case 'get_cur_wind':
+            case 'get_cur_weather_data':
+            case 'check_cur_weather':
+            case 'check_cur_finddust':
+            case 'get_day_weather':
+            case 'get_day_weather_data':
+            case 'check_day_weather':
+            case 'get_time_weather':
+            case 'get_time_weather_data':
+            case 'check_time_weather': {
+                const first = scope.next;
+                for (let i = 0; i < 3; i++) scope.alloc();
+                for (let i = 0; i < 3; i++) {
+                    const arg = this.expr(p[i] ?? '', scope);
+                    em.emit(OP_MOV, first + i, arg);
+                }
+                const dst = scope.alloc();
+                em.emit(OP_EXTENSION_READ, dst, em.stringIdx(type), first);
+                return dst;
+            }
             case 'get_table_count': {
                 const r = scope.alloc();
                 const property = String(p[1] ?? 'ROW').toUpperCase() === 'COL' ? 1 : 0;
@@ -1359,10 +1415,12 @@ export class Compiler {
                 return this.expr(p[0] ?? '', scope);
             case 'text_read': {
                 const target = String(p[0] ?? 'self');
-                const objectIndex = target === 'self' || target === ''
+                const self = target === 'self' || target === '';
+                const objectIndex = self
                     ? this.currentObject
                     : this.stage.objects.findIndex((o) => o.id === target || o.name === target);
-                if (objectIndex < 0) { this.ignore(type); return this.expr('', scope); }
+                // Functions resolve self (-1) to their calling entity, including clones.
+                if (!self && objectIndex < 0) { this.ignore(type); return this.expr('', scope); }
                 const r = scope.alloc();
                 em.emit(OP_TEXTREAD, r, objectIndex);
                 return r;
@@ -1602,6 +1660,7 @@ export class Compiler {
             case 'append_row_to_table': {
                 const property = String(p[1] ?? 'ROW').toUpperCase() === 'COL' ? 1 : 0;
                 em.emit(OP_TABLEAPPEND, this.tableSlot(p[0]), property);
+                em.emit(OP_YIELD, YIELD_TABLE_ASYNC);
                 break;
             }
             case 'set_value_from_cell': {
@@ -1620,10 +1679,11 @@ export class Compiler {
                 const property = String(p[2] ?? 'ROW').toUpperCase() === 'COL' ? 1 : 0;
                 em.emit(type === 'insert_row_to_table' ? OP_TABLEINSERT : OP_TABLEDELETE,
                     this.tableSlot(p[0]), index, property);
+                if (type === 'insert_row_to_table') em.emit(OP_YIELD, YIELD_TABLE_ASYNC);
                 break;
             }
             case 'save_current_table':
-                this.ignore(type);
+                em.emit(OP_TABLESAVE, this.tableSlot(p[0]));
                 break;
             case 'open_table':
             case 'open_table_chart':
@@ -2270,6 +2330,11 @@ export class Compiler {
                     } else this.ignore(type);
                     break;
                 }
+                // A statement-level continue is a scheduling boundary in Entry/TessVM.
+                // Without it, an early continue can bypass the loop's trailing YIELD
+                // forever and prevent other threads (and latched key releases) running.
+                // Reporter-slot delay-removal markers are handled separately in expr().
+                if (type === 'continue_repeat') em.emit(OP_YIELD);
                 const at = em.emit(OP_JMP, 0);
                 (type === 'stop_repeat' ? loop.breaks : loop.continues).push(at);
                 break;
@@ -2661,6 +2726,9 @@ export class Compiler {
 
         const scanAssignments = this.threads.length === 1 && (project.objects || []).length === 1
             ? fixedScanAssignments(project) : null;
+        const scroll = this.project.messages?.find?.((message) => message.name === '$SCROLL');
+        const tessScrollMessage = scroll ? this.messageSlot(scroll.id ?? '$SCROLL')
+            : this.messageIndex.get('$SCROLL') ?? -1;
         return {
             code: Int32Array.from(em.code),
             consts: Float64Array.from(em.consts),
@@ -2669,6 +2737,11 @@ export class Compiler {
             numericGlobalCertificates: this.numericGlobalCertificates,
             lists: this.lists,
             tables: this.tables,
+            clusterModel: Array.isArray(project.learning?.result?.centroids)
+                ? { centers: project.learning.result.centroids, count: project.learning.trainParam?.k }
+                : null,
+            usesExtensionRead: em.code.some((op, index) => index % 4 === 0 && op === OP_EXTENSION_READ),
+            tableColumnLabel: String(project.tableColumnLabel || '새로운 열').slice(0,100),
             functions: this.functions,
             threads: this.threads,
             frameSize,
@@ -2676,12 +2749,13 @@ export class Compiler {
             // These opcodes expose project time. Spare CPU budget may finish
             // computation earlier, but must not manufacture extra elapsed time.
             usesTimeBasedScheduling: em.code.some((op, index) => index % 4 === 0 &&
-                (op === OP_SLEEP || op === OP_PLAYSOUND ||
+                (op === OP_SLEEP || op === OP_PLAYSOUND || op === OP_EXTENSION_READ ||
                  (op === OP_LOADHOST && em.code[index + 2] === HOST_TIMER))),
-            // AXOLOTL skips sleeps, but never accelerates audio/timer/date clocks.
+            // Legacy metadata only: no mode may bypass explicit time/audio waits.
             onlySleepScheduling: !em.code.some((op, index) => index % 4 === 0 &&
                 (op === OP_PLAYSOUND || op === OP_SOUNDSTATE || op === OP_DATE
                     || op === OP_TIMERACT || (op === OP_LOADHOST && em.code[index + 2] === HOST_TIMER))),
+            usesImplicitAsyncScheduling: em.code.some((op,index) => index % 4 === 0 && op === OP_YIELD && em.code[index+1] === YIELD_TABLE_ASYNC),
             unsupported,
             unsupportedTotal: unsupported.reduce((a, u) => a + u.count, 0),
             // 일부러 넘긴 블록(꾸밈 전용). 관문 판정에는 안 쓰고, 보고에만 쓴다.
@@ -2696,6 +2770,7 @@ export class Compiler {
             // 장면 목록. VM이 "지금 어느 장면인가"를 들고, `장면 시작하기`가 이
             // 목록의 번호로 갈아탄다.
             scenes: this.stage.scenes,
+            tessScrollMessage,
             messages: [...this.messageIndex.keys()],
             // 복제본을 만드는 작품인가 — 호스트가 엔티티 풀 크기를 고를 근거다.
             usesClones: this.emittedClone
@@ -2704,7 +2779,7 @@ export class Compiler {
             // 호스트는 작품 이름이나 사용자 질문이 아니라 이걸 본다.
             usedHostSlots: [...this.usedHostSlots].sort((x, y) => x - y),
             usesTessVM: this.usesTessVM || this.usedHostSlots.has(HOST_IS_TESSVM)
-                || this.messageIndex.has('$SCROLL'),
+                || tessScrollMessage >= 0,
             usesDutScript: this.usesDutScript,
             hasDutCapabilityProbe: this.usesDutScript || hasDutScriptRuntimeProbe(project, true),
             dutStartupImageProbes: this.startupImageProbes.map(({contactNode, ...probe}) => probe),
@@ -2712,6 +2787,9 @@ export class Compiler {
             dutCompatibility: this.dutCompatibility,
             usesRelativeMouse: this.usedHostSlots.has(HOST_MOUSE_DX)
                 || this.usedHostSlots.has(HOST_MOUSE_DY),
+            usesTessMotion: this.usedHostSlots.has(HOST_TESS_DELTA_X) || this.usedHostSlots.has(HOST_TESS_DELTA_Y),
+            usesTessScroll: tessScrollMessage >= 0 || this.usedHostSlots.has(HOST_TESS_SCROLL_X)
+                || this.usedHostSlots.has(HOST_TESS_SCROLL_Y),
             usesDepthBuffer: this.usedHostSlots.has(HOST_DEPTH)
                 || this.usedHostSlots.has(HOST_DEPTH_TEST),
             // 호스트는 **쓰는 작품에만** 그 통로를 연다. 쓰지도 않는 작품의 붙여넣기를

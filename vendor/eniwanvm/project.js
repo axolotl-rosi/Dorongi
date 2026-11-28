@@ -21,6 +21,10 @@
 
 /** @param {object} project 파싱된 project.json @returns {object} 같은 객체(제자리 수정) */
 export function normalizeProject(project) {
+    if (typeof project?.learning === 'string') {
+        try { project.learning = JSON.parse(project.learning); }
+        catch { project.learning = null; }
+    }
     if (!project || typeof project !== 'object') return project;
 
     for (const object of project.objects || []) {
